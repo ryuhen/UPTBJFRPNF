@@ -510,15 +510,32 @@ def _recalcular_inscritos(ds: DataStore, periodo: str,
         return
     # Normaliza las claves pedidas (por si llegan como PNF+CODIGO sin espacio).
     pedidas = {(_clave_ufo(k[0]), _str(k[1]), _str(k[2])) for k in sec}
+    cambios: list[tuple[int, int]] = []
+    # Se recorren los registros FISICOS: si el SEA tiene borrados logicos, el
+    # indice de `tabla.rows` no coincide con la posicion en el archivo.
+    for r in leer_registros_fisicos(sea_path):
+        if r["_DELETED"]:
+            continue
+        k = (_clave_ufo(r.get("UFO_CLAVE")), _str(r.get("TURNO")),
+             _str(r.get("SECCION")))
+        if k not in pedidas:
+            continue
+        real = conteo.get(k, 0)
+        try:
+            actual = int(r.get("INSCRITOS") or 0)
+        except (TypeError, ValueError):
+            actual = -1
+        if actual != real:
+            cambios.append((r["_INDICE"], real))
+    if not cambios:
+        return
+
+    # El SEA tambien se escribe: se respalda igual que el INS antes de tocarlo.
+    _respaldo(sea_path, f"recalcular_inscritos_{periodo}")
     _n, hlen, rlen = _dbf_header_info(sea_path)
     with open(sea_path, "r+b") as fh:
-        for i, r in enumerate(tabla.rows):
-            k = (_clave_ufo(r.get("UFO_CLAVE")), _str(r.get("TURNO")),
-                 _str(r.get("SECCION")))
-            if k not in pedidas:
-                continue
-            real = conteo.get(k, 0)
-            fh.seek(hlen + i * rlen + fld.offset)
+        for indice, real in cambios:
+            fh.seek(hlen + indice * rlen + fld.offset)
             fh.write(str(real).rjust(fld.length).encode("latin-1"))
 
 
