@@ -52,6 +52,69 @@ python pnfPY\gui.py
 
 ---
 
+## Alta de alumnos, inscripción y carga docente
+
+Flujo completo para dar de alta un alumno, inscribirlo por año/período y
+enviarle su carga a un docente sin que la universidad pierda la capacidad de
+leerla.
+
+```powershell
+cd pnfPY
+$env:PNFPY_DATOS = "C:\...\CASRCE2026"   # carpeta con las sedes (opcional)
+
+# 1. Alta del alumno (ALM.DBF + CC.DBF)
+python pnf2.py alumno-alta --sede barinas --cedula 12345678 `
+    --nombres "ANA CAROLINA" --apellidos "PEREZ GOMEZ" --sexo F `
+    --fecha-nacimiento 2000-05-10 --pnf 8EK2020 --turno D --previa
+
+# 2. Inscripción masiva por año/período (CSV: cedula,codigo,turno,seccion)
+python pnf2.py plantilla-inscripcion --destino inscripcion.csv
+python pnf2.py inscribir-masivo inscripcion.csv --sede barinas --periodo 2025 --previa
+
+# 3. Asignación de docente + sobre para correo
+python pnf2.py carga-docente-claves
+python pnf2.py docente-asignar --sede barinas --periodo 2025 `
+    --docente-id 14555666 --docente-nombre "JOSE PEREZ" `
+    --correo jperez@uptjfr.edu.ve --seccion "B-EK-1-2020-2:D:A"
+
+# 4. El DOCENTE abre el .pnfcarga y crea/edita SU clave
+python pnf2.py carga-docente-abrir carga_14555666_barinas_2025.pnfcarga `
+    --confirmar --notas "Carga recibida"
+
+# 5. La UNIVERSIDAD lee sin la clave del docente y carga los DBF
+python pnf2.py carga-docente-leer-uc carga_14555666_barinas_2025.pnfcarga
+python pnf2.py carga-docente-importar carga_14555666_barinas_2025.pnfcarga `
+    --sede barinas --aplicar
+```
+
+Cómo funciona el sobre `.pnfcarga`:
+
+- El **contenido** va cifrado con AES-256-GCM.
+- La clave de contenido se envuelve dos veces: con **RSA-OAEP-SHA256** para la
+  universidad y con **PBKDF2-HMAC-SHA256 (600.000 iteraciones) + AES-GCM** para
+  el docente (su clave la elige él).
+- La **asignación** (sede, período, docente, secciones) va firmada con
+  **Ed25519** por la universidad y es inmutable para el docente; el docente solo
+  edita su `respuesta` y sus `notas`, y firma el contenido con su propia clave.
+- La universidad detecta cualquier alteración (firma inválida o copia pública
+  que no coincide con el contenido descifrado).
+
+Dependencia opcional:
+
+```powershell
+python -m pip install cryptography
+```
+
+Variables de entorno útiles: `PNFPY_DATOS` (carpeta de sedes),
+`PNFPY_LLAVES` (llaves institucionales), `PNFPY_DOCENTES` (registro de huellas
+de docentes) y `PNFPY_CLAVE_UC` (protege las llaves RSA/Ed25519 con contraseña).
+
+Toda escritura en DBF guarda antes una copia en `DATA\_respaldos\` y deja un
+evento en `DATA\_multiusuario\eventos.log`; los comandos nuevos son
+**vista previa** por defecto (`--previa` / sin `--aplicar`).
+
+---
+
 ## Regenerar el repositorio
 
 ```powershell

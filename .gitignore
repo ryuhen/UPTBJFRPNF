@@ -80,6 +80,9 @@ pnfPY/DATA/
 pnfPY/registros/
 pnfPY/exportaciones/
 pnfPY/cargas_notas/
+pnfPY/cargas_docentes/
+pnfPY/datos_institucionales/
+**/*.pnfcarga
 **/_respaldos/
 **/_multiusuario/
 sede.local.json

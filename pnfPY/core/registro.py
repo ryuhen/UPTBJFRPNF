@@ -15,6 +15,8 @@ programa.
 """
 from __future__ import annotations
 
+import os
+
 from .data_store import DataStore
 from .sedes import Sede, descubrir_sedes, resolver_entorno
 
@@ -31,9 +33,12 @@ class Registro:
         if sedes is not None:
             lista = sedes
         else:
+            # Permite trabajar sobre una carpeta externa sin copiarla:
+            #   set PNFPY_DATOS=C:\...\CASRCE2026
+            raiz = raiz or os.environ.get("PNFPY_DATOS") or None
             # Detecta el entorno: carpeta `sedes\` (multi) o `DATA\` (simple).
             self.entorno = resolver_entorno(raiz)
-            lista = self.entorno.sedes if self.entorno.sedes else descubrir_sedes()
+            lista = self.entorno.sedes if self.entorno.sedes else descubrir_sedes(raiz)
 
         for s in lista:
             self._sedes[s.clave.lower()] = s

@@ -64,7 +64,10 @@ def _raiz_programa() -> str:
 
 
 RAIZ = _raiz_programa()                     # ...\pnfPY  o  carpeta del .exe
-DATOS_DIR = os.path.join(RAIZ, "datos")     # ...\datos
+#: Permite apuntar a otra carpeta de datos sin copiarla:
+#:   set PNFPY_DATOS=C:\...\CASRCE2026
+DATOS_DIR = (os.environ.get("PNFPY_DATOS")
+             or os.path.join(RAIZ, "datos"))  # ...\datos
 
 #: Nombre de la carpeta que agrupa varias sedes (nueva convencion).
 CARPETA_SEDES = "sedes"
@@ -147,44 +150,119 @@ def _nombre_bonito(clave: str) -> str:
 
 
 def descubrir_sedes(datos_dir: str | None = None) -> list[Sede]:
-    """Recorre `datos\\` y devuelve una `Sede` por cada subcarpeta con DATA.
+    """Recorre una carpeta y devuelve una `Sede` por cada carpeta con DATA.
 
-    Acepta que la carpeta DATA se llame DATA, data o Data.
+    Entiende las dos organizaciones reales:
+
+      * pnfPY\\datos\\socopo\\DATA\\...        (una carpeta por sede)
+      * CASRCE2026\\Data Socopó\\Data PNF Socopó\\...  (anidada, nombre libre)
+      * CASRCE2026\\Data BARINAS\\...          (la propia carpeta ES la DATA)
+      * CASRCE2026\\Data Barinitas\\DBF Barinitas\\...
+
+    El nombre de la sede se deduce del nombre de la carpeta. La busqueda es
+    recursiva (hasta 3 niveles) para aceptar las estructuras irregulares que
+    dejo el sistema legado.
     """
     datos_dir = datos_dir or DATOS_DIR
     sedes: list[Sede] = []
     if not os.path.isdir(datos_dir):
         return sedes
 
+    # Si la propia carpeta es una DATA, se trata como una sola sede.
+    if es_data_dir(datos_dir):
+        nombre = _nombre_bonito_desde_dir(os.path.basename(datos_dir.rstrip("\\/")))
+        return [Sede(clave=_clave_sede(nombre), nombre=nombre,
+                     raiz=datos_dir, data_dir=datos_dir, disponible=True)]
+
     for clave in sorted(os.listdir(datos_dir)):
         raiz_sede = os.path.join(datos_dir, clave)
         if not os.path.isdir(raiz_sede):
             continue
+        # Carpetas de trabajo (respaldos, _reversa, _bin, .git...) no son sedes.
+        if clave.startswith(("_", ".")):
+            continue
 
-        data_dir = None
-        for nombre in ("DATA", "data", "Data"):
-            cand = os.path.join(raiz_sede, nombre)
-            if os.path.isdir(cand):
-                data_dir = cand
-                break
-
-        if data_dir is None:
-            # sede declarada pero sin carpeta DATA todavia
+        candidatas = _carpetas_datos(raiz_sede)
+        if not candidatas:
+            # Solo se anuncia una sede vacia si su nombre es una sede conocida
+            # (asi no aparecen carpetas sueltas como si fueran sedes).
+            nombre_vacio = _nombre_bonito_desde_dir(clave)
+            if _sin_acentos(nombre_vacio).lower() not in SEDES_CONOCIDAS:
+                continue
             sedes.append(Sede(
-                clave=clave, nombre=_nombre_bonito(clave),
+                clave=_clave_sede(nombre_vacio),
+                nombre=nombre_vacio,
                 raiz=raiz_sede, data_dir=os.path.join(raiz_sede, "DATA"),
                 disponible=False,
             ))
             continue
 
-        s = Sede(
-            clave=clave, nombre=_nombre_bonito(clave),
-            raiz=raiz_sede, data_dir=data_dir,
-        )
-        s.disponible = s.existe_data()
-        sedes.append(s)
+        for data_dir in candidatas:
+            nombre = _nombre_bonito_desde_dir(clave)
+            # Si la carpeta de datos aporta un nombre de sede mas explicito
+            # (p.ej. "DBF Barinitas" dentro de "Data Barinitas") se usa.
+            rel = os.path.relpath(data_dir, raiz_sede)
+            if rel not in (".", ""):
+                nombre_rel = _nombre_bonito_desde_dir(os.path.basename(data_dir))
+                if nombre_rel in SEDES_CONOCIDAS.values():
+                    nombre = nombre_rel
+            s = Sede(
+                clave=_clave_sede(nombre), nombre=nombre,
+                raiz=raiz_sede, data_dir=data_dir,
+            )
+            s.disponible = s.existe_data()
+            # Evitar sedes repetidas por estructuras anidadas o copias
+            # exactas del mismo DATA (p.ej. "DATA" y "Data PNF Socopó").
+            previa = next((x for x in sedes if x.clave == s.clave), None)
+            if previa is not None and _misma_data(previa.data_dir, s.data_dir):
+                continue
+            if previa is not None:
+                # Misma sede con datos distintos: clave unica con sufijo.
+                n = 2
+                while any(x.clave == f"{s.clave}{n}" for x in sedes):
+                    n += 1
+                s.clave = f"{s.clave}{n}"
+            sedes.append(s)
 
     return sedes
+
+
+def _misma_data(a: str, b: str) -> bool:
+    """True si dos carpetas DATA son la misma copia (compara ALM.DBF)."""
+    if os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b)):
+        return True
+    fa = dbf_reader.find_dbf(a, "ALM")
+    fb = dbf_reader.find_dbf(b, "ALM")
+    if not fa or not fb:
+        return False
+    try:
+        if os.path.getsize(fa) != os.path.getsize(fb):
+            return False
+        import hashlib
+        with open(fa, "rb") as fh1, open(fb, "rb") as fh2:
+            return hashlib.sha1(fh1.read()).digest() == hashlib.sha1(fh2.read()).digest()
+    except OSError:
+        return False
+
+
+def _carpetas_datos(raiz: str, profundidad: int = 3) -> list[str]:
+    """Busca recursivamente carpetas que sean una DATA valida (ALM+UFO+INS)."""
+    if not os.path.isdir(raiz):
+        return []
+    if es_data_dir(raiz):
+        return [raiz]
+    if profundidad <= 0:
+        return []
+    encontradas: list[str] = []
+    try:
+        entradas = sorted(os.listdir(raiz))
+    except OSError:
+        return []
+    for entrada in entradas:
+        sub = os.path.join(raiz, entrada)
+        if os.path.isdir(sub):
+            encontradas.extend(_carpetas_datos(sub, profundidad - 1))
+    return encontradas
 
 
 def obtener_sede(clave: str, datos_dir: str | None = None) -> Sede | None:
@@ -198,13 +276,21 @@ def obtener_sede(clave: str, datos_dir: str | None = None) -> Sede | None:
 # --------------------------------------------------------------------------- #
 #  Deteccion de entorno: multi-sede (carpeta 'sedes') vs una sola 'DATA'
 # --------------------------------------------------------------------------- #
+def _sin_acentos(texto: str) -> str:
+    """Minusculas sin tildes (Socopó -> socopo) para reconocer sedes."""
+    import unicodedata
+    base = unicodedata.normalize("NFD", (texto or "").lower())
+    return "".join(c for c in base if unicodedata.category(c) != "Mn")
+
+
 def _nombre_bonito_desde_dir(nombre: str) -> str:
     """Deriva una clave/nombre de sede a partir del nombre de la carpeta.
 
-    Acepta cosas como 'DATA SOCOPO', 'DataSocopo', 'socopo_data', 'SOCOPO'.
-    Si no se reconoce una sede conocida, se usa el propio nombre saneado.
+    Acepta cosas como 'DATA SOCOPO', 'DataSocopo', 'socopo_data', 'SOCOPO',
+    'Data Socopó' o 'DBF Barinitas'. Si no se reconoce una sede conocida, se
+    usa el propio nombre saneado.
     """
-    base = nombre.strip().lower()
+    base = _sin_acentos(nombre)
     # quitar palabras genericas
     for ruido in ("data", "dbf", "_data", "_dbf", "datos"):
         base = base.replace(ruido, " ")
@@ -348,6 +434,17 @@ def resolver_entorno(raiz: str | None = None) -> Entorno:
                     modo="multi", sedes=sedes, raiz_detectada=cand,
                     mensaje=f"Modo multi-sede: {len(sedes)} sede(s) en {cand}",
                 )
+
+    # 1b) Carpeta irregular del legado (p.ej. CASRCE2026 con "Data <SEDE>"
+    #     y subcarpetas "DBF"/"Data PNF"). Se busca recursivamente.
+    if raiz != RAIZ or os.environ.get("PNFPY_DATOS"):
+        sedes = descubrir_sedes(raiz)
+        if sedes:
+            return Entorno(
+                modo="multi", sedes=sedes, raiz_detectada=raiz,
+                mensaje=f"Modo multi-sede: {len(sedes)} sede(s) detectada(s) "
+                        f"en {raiz}",
+            )
 
     # 2) Carpeta DATA unica (convencion del legado: pnf.exe junto a DATA)
     for nombre in (CARPETA_DATA, "data", "Data"):

@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import struct
 from dataclasses import dataclass, field
+from datetime import date, datetime
 
 from .data_store import DataStore, Inscripcion, Seccion
 from . import dbf_reader
@@ -47,10 +48,13 @@ class Resultado:
 # --------------------------------------------------------------------------- #
 #  Helpers de escritura DBF (append / marcar borrado)
 # --------------------------------------------------------------------------- #
-def _respaldo(path: str, motivo: str) -> None:
-    """Copia de seguridad antes de escribir (evita import circular)."""
+def _respaldo(path: str, motivo: str) -> str | None:
+    """Copia de seguridad antes de escribir (evita import circular).
+
+    Devuelve la ruta del respaldo creado en ``DATA\\_respaldos`` (o None).
+    """
     from .multiusuario import escribir_dbf
-    escribir_dbf(path, motivo)
+    return escribir_dbf(path, motivo)
 
 
 def _dbf_header_info(path: str) -> tuple[int, int, int]:
@@ -63,17 +67,45 @@ def _dbf_header_info(path: str) -> tuple[int, int, int]:
     return n, hlen, rlen
 
 
+def _fecha_dbf(valor) -> str:
+    """Convierte date/datetime/'AAAA-MM-DD'/'AAAAMMDD' al formato DBF AAAAAMMDD."""
+    if valor in (None, ""):
+        return ""
+    if isinstance(valor, datetime):
+        return valor.strftime("%Y%m%d")
+    if isinstance(valor, date):
+        return valor.strftime("%Y%m%d")
+    texto = str(valor).strip()
+    limpio = "".join(ch for ch in texto if ch.isdigit())
+    if len(limpio) == 8:
+        return limpio
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(texto, fmt).strftime("%Y%m%d")
+        except ValueError:
+            continue
+    return ""
+
+
 def _fmt_field(valor, fld: dbf_reader.DbfField) -> bytes:
     """Formatea un valor al ancho/tipo del campo DBF (latin-1)."""
     if valor is None:
         s = ""
     elif fld.type in ("N", "F"):
-        if isinstance(valor, float) and fld.decimals:
+        try:
+            num = float(valor)
+        except (TypeError, ValueError):
+            num = None
+        if num is None:
+            s = ""
+        elif isinstance(valor, float) and fld.decimals:
             s = f"{valor:.{fld.decimals}f}"
         else:
-            s = str(int(valor)) if float(valor).is_integer() else str(valor)
+            s = str(int(num)) if num.is_integer() else str(num)
     elif fld.type == "L":
         s = "T" if valor in (True, "T", "Y", 1) else "F"
+    elif fld.type == "D":
+        s = _fecha_dbf(valor)
     else:
         s = str(valor)
     raw = s.encode("latin-1", "replace")[: fld.length]
@@ -113,6 +145,67 @@ def marcar_borrado(path: str, indice: int) -> bool:
     with open(path, "r+b") as fh:
         fh.seek(hlen + indice * rlen)
         fh.write(b"*")
+    return True
+
+
+def leer_registros_fisicos(path: str) -> list[dict]:
+    """Lee TODOS los registros (incluye borrados) conservando el indice real.
+
+    Cada fila lleva ``_INDICE`` (posicion fisica 0-based) y ``_DELETED``.
+    Es la base para actualizar un registro sin haberlo reubicado.
+    """
+    tabla = dbf_reader.read_dbf(path, keep_deleted=True)
+    filas: list[dict] = []
+    with open(path, "rb") as fh:
+        fh.seek(tabla.header_len)
+        for i in range(tabla.n_records):
+            rec = fh.read(tabla.record_len)
+            if len(rec) < tabla.record_len:
+                break
+            fila: dict = {"_INDICE": i, "_DELETED": rec[0:1] == b"*"}
+            for fld in tabla.fields:
+                raw = rec[fld.offset:fld.offset + fld.length]
+                fila[fld.name] = dbf_reader._decode(raw, fld.type)
+            filas.append(fila)
+    return filas
+
+
+def buscar_registro(path: str, criterios: dict) -> tuple[int, dict] | None:
+    """Busca la primera fila viva que cumpla `{campo: valor}` (case-insensitive).
+
+    Devuelve ``(indice_fisico, fila)`` o ``None``. Compara como texto recortado.
+    """
+    def _norm(v) -> str:
+        return "" if v is None else str(v).strip().upper()
+
+    objetivos = {k.upper(): _norm(v) for k, v in criterios.items()}
+    for fila in leer_registros_fisicos(path):
+        if fila["_DELETED"]:
+            continue
+        if all(_norm(fila.get(campo)) == val for campo, val in objetivos.items()):
+            return fila["_INDICE"], fila
+    return None
+
+
+def actualizar_registro(path: str, indice: int, valores: dict) -> bool:
+    """Actualiza campos puntuales de un registro EXISTENTE (sin moverlo).
+
+    Solo escribe los campos indicados en `valores`; el resto del registro
+    (incluida la bandera de borrado) queda intacto. Devuelve True si escribio.
+    """
+    n, hlen, rlen = _dbf_header_info(path)
+    if not (0 <= indice < n):
+        return False
+    tabla = dbf_reader.read_dbf(path, keep_deleted=True)
+    campos = {f.name.upper(): f for f in tabla.fields}
+    with open(path, "r+b") as fh:
+        pos = hlen + indice * rlen
+        for nombre, valor in valores.items():
+            fld = campos.get(str(nombre).upper())
+            if fld is None:
+                continue
+            fh.seek(pos + fld.offset)
+            fh.write(_fmt_field(valor, fld))
     return True
 
 
@@ -303,34 +396,33 @@ def anular(ds: DataStore, cedula: str, codigo: str,
     if not ins_path:
         return Resultado(False, f"No existe INS{periodo}.DBF.")
 
-    tabla = dbf_reader.read_dbf(ins_path)
-    idx = None
-    for i, r in enumerate(tabla.rows):
-        if str(r.get("A_ID")).strip() == ced and str(r.get("CODIGO")).strip() == str(codigo).strip():
-            idx = i
-            if r.get("NOTA") not in (None, 0) or r.get("ASISTENCIA") not in (None, 0):
-                return Resultado(
-                    False,
-                    "No se puede anular: la UC ya tiene nota o asistencia "
-                    "registrada (regla del sistema).",
-                )
-            break
-    if idx is None:
-        return Resultado(False, "No se encontro esa inscripcion.")
-
-    # Necesitamos el indice real en el archivo (read_dbf puede omitir borrados)
-    real = _indice_real(ins_path, ced, str(codigo))
+    # Un solo recorrido con indice FISICO (incluye borrados).
+    real, fila = buscar_inscripcion(ins_path, ced, str(codigo))
     if real is None:
-        return Resultado(False, "No se pudo anular la inscripcion.")
+        return Resultado(False, "No se encontro esa inscripcion.")
+    if (fila.get("NOTA") not in (None, 0)
+            or fila.get("ASISTENCIA") not in (None, 0)):
+        return Resultado(
+            False,
+            "No se puede anular: la UC ya tiene nota o asistencia "
+            "registrada (regla del sistema).",
+        )
+
     _respaldo(ins_path, f"anular_{ced}")
     if not marcar_borrado(ins_path, real):
         return Resultado(False, "No se pudo anular la inscripcion.")
 
-    ds.cargado = False
-    ds.ins.clear()
-    ds.periodos.clear()
+    # El contador INSCRITOS se recalcula desde las inscripciones vivas del
+    # INS (nunca sumando a ciegas, que se descuadra con usos concurrentes).
+    _recalcular_inscritos(ds, periodo, sec={
+        (f"{fila.get('CARRERA') or ''}{fila.get('CODIGO') or ''}",
+         _str(fila.get("TURNO")), _str(fila.get("SECCION")))
+    })
+
+    # Refrescar el indice en memoria (se puede diferir con ds.refresco_diferido
+    # para no recargar la sede N veces al aplicar una tanda completa).
     if not getattr(ds, "refresco_diferido", False):
-        ds.cargar()
+        ds.refrescar()
     return Resultado(True, f"Inscripcion anulada: {codigo} ({periodo}).")
 
 
@@ -346,38 +438,92 @@ def _a_unica(cedula: str, sec: Seccion) -> str:
     return f"{cedula:<15}{sec.pnf_codigo:<8}{sec.codigo:<20}{sec.turno}{sec.seccion}"
 
 
-def _ajustar_inscritos(ds: DataStore, sec: Seccion, delta: int) -> None:
-    path = ds.sede.archivo(f"SEA{sec.periodo}")
-    if not path:
-        return
-    try:
-        tabla = dbf_reader.read_dbf(path)
-        fld = tabla.get_field("INSCRITOS")
-        if fld is None:
-            return
-        n, hlen, rlen = _dbf_header_info(path)
-        # buscar la fila de esta seccion (por UFO_CLAVE + TURNO + SECCION)
-        with open(path, "r+b") as fh:
-            for i, r in enumerate(tabla.rows):
-                clave = str(r.get("UFO_CLAVE")).strip()
-                if (clave[:8].strip() == sec.pnf_codigo
-                        and clave[8:].strip() == sec.codigo
-                        and str(r.get("TURNO")).strip() == sec.turno
-                        and str(r.get("SECCION")).strip() == sec.seccion):
-                    actual = r.get("INSCRITOS") or 0
-                    nuevo = max(0, int(actual) + delta)
-                    pos = hlen + i * rlen + fld.offset
-                    fh.seek(pos)
-                    fh.write(str(nuevo).rjust(fld.length).encode("latin-1"))
-                    return
-    except Exception:  # pragma: no cover - no critico
-        pass
+def _str(v) -> str:
+    """Texto recortado, tolerante a None."""
+    return "" if v is None else str(v).strip()
 
 
-def _indice_real(path: str, cedula: str, codigo: str) -> int | None:
-    """Indice fisico (contando borrados) de la fila de esa inscripcion."""
+def _seccion_key(fila: dict[str, object]) -> tuple[str, str, str]:
+    """Clave de seccion que usa la oferta (SEA): (UFO_CLAVE, TURNO, SECCION).
+
+    El `UFO_CLAVE` del legado separa el PNF del codigo con un espacio
+    ("8EK2020 B-EK-1-2020-2"); el INS los guarda en dos campos (`CARRERA` y
+    `CODIGO`). Se comparan sin espacios para que ambas formas coincidan.
+    """
+    return (_clave_ufo(f"{fila.get('CARRERA') or ''}{fila.get('CODIGO') or ''}"),
+            _str(fila.get("TURNO")), _str(fila.get("SECCION")))
+
+
+def _clave_ufo(valor) -> str:
+    """Normaliza una clave PNF+UC quitando todos los espacios."""
+    return "".join(_str(valor).split()).upper()
+
+
+def buscar_inscripcion(path: str, cedula: str, codigo: str
+                       ) -> tuple[int | None, dict]:
+    """Busca la inscripcion viva de (cedula, codigo) en un INS####.DBF.
+
+    Devuelve `(indice_fisico, fila)`. El indice cuenta tambien los registros
+    borrados, que es lo que necesita `seek(hlen + idx * rlen)` para escribir
+    en el registro correcto. Si no existe devuelve `(None, {})`.
+    """
     tabla = dbf_reader.read_dbf(path, keep_deleted=True)
+    ced = _str(cedula)
+    cod = _str(codigo)
     for i, r in enumerate(tabla.rows):
-        if str(r.get("A_ID")).strip() == cedula and str(r.get("CODIGO")).strip() == codigo:
-            return i
-    return None
+        if r.get("_DELETED"):
+            continue
+        if _str(r.get("A_ID")) == ced and _str(r.get("CODIGO")) == cod:
+            return i, r
+    return None, {}
+
+
+def _contar_inscritos(path: str) -> dict[tuple[str, str, str], int]:
+    """Cuenta las inscripciones VIVAS por seccion en un INS####.DBF."""
+    conteo: dict[tuple[str, str, str], int] = {}
+    tabla = dbf_reader.read_dbf(
+        path, fields={"CARRERA", "CODIGO", "TURNO", "SECCION"})
+    for r in tabla.rows:
+        if not _str(r.get("CODIGO")):
+            continue
+        k = _seccion_key(r)
+        conteo[k] = conteo.get(k, 0) + 1
+    return conteo
+
+
+def _recalcular_inscritos(ds: DataStore, periodo: str,
+                          sec: set[tuple[str, str, str]]
+                          ) -> None:
+    """Fija INSCRITOS en SEA de esas secciones con el conteo real del INS.
+
+    Se recalcula (no se suma un delta leido antes), asi que dos usuarios
+    escribiendo a la vez no se pisan el contador.
+    """
+    ins_path = ds.sede.archivo(f"INS{periodo}")
+    sea_path = ds.sede.archivo(f"SEA{periodo}")
+    if not ins_path or not sea_path:
+        return
+    conteo = _contar_inscritos(ins_path)
+    tabla = dbf_reader.read_dbf(sea_path)
+    fld = tabla.get_field("INSCRITOS")
+    if fld is None:
+        return
+    # Normaliza las claves pedidas (por si llegan como PNF+CODIGO sin espacio).
+    pedidas = {(_clave_ufo(k[0]), _str(k[1]), _str(k[2])) for k in sec}
+    _n, hlen, rlen = _dbf_header_info(sea_path)
+    with open(sea_path, "r+b") as fh:
+        for i, r in enumerate(tabla.rows):
+            k = (_clave_ufo(r.get("UFO_CLAVE")), _str(r.get("TURNO")),
+                 _str(r.get("SECCION")))
+            if k not in pedidas:
+                continue
+            real = conteo.get(k, 0)
+            fh.seek(hlen + i * rlen + fld.offset)
+            fh.write(str(real).rjust(fld.length).encode("latin-1"))
+
+
+def _ajustar_inscritos(ds: DataStore, sec: Seccion, delta: int) -> None:
+    """Recalcula INSCRITOS de `sec` desde el INS (delta se conserva por API)."""
+    _recalcular_inscritos(ds, sec.periodo, {
+        (sec.ufo_clave, _str(sec.turno), _str(sec.seccion))
+    })

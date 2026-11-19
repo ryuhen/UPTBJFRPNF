@@ -504,6 +504,420 @@ def _cmd_registro_aplicar(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- #
+#  Alta de alumnos e inscripcion masiva
+# --------------------------------------------------------------------------- #
+def _pedir_password(confirmar: bool = False) -> str:
+    """Pide una contrasena por teclado (nunca por linea de comandos)."""
+    import getpass
+    clave = getpass.getpass("Clave: ")
+    if confirmar:
+        otra = getpass.getpass("Repita la clave: ")
+        if clave != otra:
+            raise ValueError("Las claves no coinciden.")
+    return clave
+
+
+def _cmd_alumno_alta(args: argparse.Namespace) -> int:
+    from core import alumnos as AL
+    reg = Registro()
+    try:
+        ds = reg.cargar(args.sede)
+    except KeyError:
+        print(f"Sede desconocida: {args.sede}")
+        return 1
+    datos = {
+        "cedula": args.cedula,
+        "nombres": args.nombres,
+        "apellidos": args.apellidos,
+        "sexo": args.sexo,
+        "fecha_nacimiento": args.fecha_nacimiento,
+        "fecha_ingreso": args.fecha_ingreso,
+        "telefono1": args.telefono1,
+        "telefono2": args.telefono2,
+        "estado_civil": args.estado_civil,
+        "nacionalidad": args.nacionalidad,
+        "estado_residencia": args.estado,
+        "municipio": args.municipio,
+        "direccion": args.direccion,
+        "lugar_nacimiento": args.lugar_nacimiento,
+        "pnf_codigo": args.pnf,
+        "turno": args.turno,
+    }
+    res = AL.alta_alumno(ds, datos, previa=args.previa,
+                         crear_cc=not args.sin_cc)
+    print("OK:" if res.ok else "ERROR:", res.mensaje)
+    for d in res.detalle:
+        print("  - " + d)
+    if res.respaldo:
+        print(f"  Respaldo: {res.respaldo}")
+    if res.ok and args.previa:
+        print("\nVuelva a ejecutar sin --previa para escribir en los DBF.")
+    return 0 if res.ok else 1
+
+
+def _cmd_alumno_actualizar(args: argparse.Namespace) -> int:
+    from core import alumnos as AL
+    reg = Registro()
+    try:
+        ds = reg.cargar(args.sede)
+    except KeyError:
+        print(f"Sede desconocida: {args.sede}")
+        return 1
+    cambios: dict = {}
+    for par in args.campo or []:
+        if "=" not in par:
+            print(f"Formato invalido en --campo: {par!r} (use CAMPO=VALOR)")
+            return 1
+        clave, valor = par.split("=", 1)
+        cambios[clave.strip()] = valor.strip()
+    for nombre in ("nombres", "apellidos", "telefono1", "direccion",
+                   "municipio", "estado_residencia", "lugar_nacimiento"):
+        valor = getattr(args, nombre, None)
+        if valor is not None:
+            cambios[nombre] = valor
+    if not cambios:
+        print("Indique al menos un --campo CAMPO=VALOR.")
+        return 1
+    res = AL.actualizar_alumno(ds, args.cedula, cambios, previa=args.previa)
+    print("OK:" if res.ok else "ERROR:", res.mensaje)
+    for d in res.detalle:
+        print("  - " + d)
+    return 0 if res.ok else 1
+
+
+def _cmd_inscribir_masivo(args: argparse.Namespace) -> int:
+    from core import alumnos as AL
+    reg = Registro()
+    try:
+        ds = reg.cargar(args.sede)
+    except KeyError:
+        print(f"Sede desconocida: {args.sede}")
+        return 1
+    if not os.path.isfile(args.archivo):
+        print(f"No existe el archivo: {args.archivo}")
+        return 1
+    filas = AL._leer_filas_inscripcion(args.archivo)
+    if not filas:
+        print("El archivo no tiene filas con cedula y codigo.")
+        return 1
+    resultados = AL.inscribir_masivo(ds, args.periodo or "", filas,
+                                     forzar=args.forzar, previa=args.previa)
+    print(f"INSCRIPCION MASIVA - {ds.sede.nombre}")
+    print(f"  Archivo: {args.archivo}")
+    print(f"  Filas  : {len(resultados)}")
+    print("-" * 84)
+    ok = 0
+    for r in resultados:
+        if r.ok:
+            ok += 1
+            print(f"  OK      {r.cedula:<12}{r.codigo}")
+        else:
+            print(f"  ERROR   {r.cedula:<12}{r.codigo}  {r.mensaje}")
+        for d in r.detalle:
+            print(f"          {d}")
+    print("-" * 84)
+    print(f"Correctas: {ok} de {len(resultados)}")
+    if args.previa:
+        print("VISTA PREVIA: no se escribio nada. Quite --previa para aplicar.")
+    return 0 if ok == len(resultados) else 1
+
+
+def _cmd_plantilla_inscripcion(args: argparse.Namespace) -> int:
+    from core import alumnos as AL
+    destino = args.destino or "plantilla_inscripcion.csv"
+    AL.plantilla_inscripcion(destino)
+    print(f"Plantilla escrita en: {destino}")
+    print("Columnas: cedula, codigo, turno, seccion")
+    print("Si inscribe varios periodos, agregue una columna 'periodo'.")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+#  Asignacion de docentes y sobre cifrado
+# --------------------------------------------------------------------------- #
+def _parsear_seccion(texto: str) -> tuple[str, str, str]:
+    """Acepta 'CODIGO:TURNO:SECCION' o 'CODIGO/TURNO/SECCION'."""
+    limpio = texto.strip()
+    for sep in (":", "/"):
+        if sep in limpio:
+            partes = [p.strip() for p in limpio.split(sep)]
+            if len(partes) >= 3:
+                return partes[0], partes[1].upper(), partes[2].upper()
+    raise ValueError(f"Seccion invalida: {texto!r} "
+                     "(use CODIGO:TURNO:SECCION)")
+
+
+def _cmd_docente_asignar(args: argparse.Namespace) -> int:
+    from core import carga_docente as CD
+    reg = Registro()
+    try:
+        ds = reg.cargar(args.sede)
+    except KeyError:
+        print(f"Sede desconocida: {args.sede}")
+        return 1
+    secciones = []
+    for texto in args.seccion or []:
+        try:
+            codigo, turno, seccion = _parsear_seccion(texto)
+        except ValueError as e:
+            print(e)
+            return 1
+        sec = ds.seccion(codigo, turno, seccion, args.periodo)
+        if sec is None:
+            print(f"No existe la seccion {codigo} {turno}-{seccion} "
+                  f"en el periodo {args.periodo} de {ds.sede.nombre}.")
+            return 1
+        secciones.append(sec)
+    if not secciones:
+        print("Indique al menos una --seccion CODIGO:TURNO:SECCION.")
+        return 1
+    docente = {
+        "id": args.docente_id,
+        "nombre": args.docente_nombre,
+        "correo": args.correo,
+        "telefono": args.telefono,
+        "abreviacion": args.abreviacion,
+    }
+    res = CD.asignar_docente(ds, docente, secciones, args.periodo,
+                             previa=args.previa, destino=args.destino)
+    print("OK:" if res.ok else "ERROR:", res.mensaje)
+    detalle = (res.datos or {}).get("detalle", []) if res.datos else []
+    for d in detalle:
+        print("  - " + d)
+    if res.ruta:
+        print(f"  Sobre listo para enviar: {res.ruta}")
+        print("  Enviele ese archivo al docente por correo.")
+    elif res.ok and args.previa:
+        print("VISTA PREVIA: no se escribio el DBF ni se emitio el sobre.")
+    return 0 if res.ok else 1
+
+
+def _cmd_docente_secciones(args: argparse.Namespace) -> int:
+    from core import carga_docente as CD
+    reg = Registro()
+    try:
+        ds = reg.cargar(args.sede)
+    except KeyError:
+        print(f"Sede desconocida: {args.sede}")
+        return 1
+    secs = CD.secciones_de_docente(ds, args.docente, args.periodo)
+    if not secs:
+        print(f"El docente {args.docente} no tiene secciones asignadas"
+              + (f" en {args.periodo}" if args.periodo else "") + ".")
+        return 1
+    print(f"SECCIONES DEL DOCENTE {args.docente} - {ds.sede.nombre}")
+    print("-" * 96)
+    print(f"{'PERIODO':<8}{'CODIGO':<14}{'TUR':>4}{'SEC':>4}{'CUPO':>6}"
+          f"{'INSC':>6}  UC")
+    print("-" * 96)
+    for s in secs:
+        print(f"{s.periodo:<8}{s.codigo:<14}{s.turno:>4}{s.seccion:>4}"
+              f"{s.cupo:>6}{s.inscritos:>6}  {s.nombre[:36]}")
+    print("-" * 96)
+    print(f"Total: {len(secs)} seccion(es)")
+    return 0
+
+
+def _cmd_carga_docente_claves(args: argparse.Namespace) -> int:
+    from core import carga_docente as CD
+    if not CD.CRYPTO_DISPONIBLE:
+        print("Falta la libreria 'cryptography'. Instalela con:")
+        print("    python -m pip install cryptography")
+        return 1
+    uni = CD.Universidad(llaves_dir=args.llaves)
+    uni.asegurar()
+    pub = CD.serialization.load_pem_public_key(uni.clave_publica_firma_pem())
+    huella = CD._huella(pub.public_bytes(
+        CD.serialization.Encoding.Raw, CD.serialization.PublicFormat.Raw))
+    print("LLAVES INSTITUCIONALES")
+    print(f"  Carpeta        : {uni.dir}")
+    print(f"  RSA privada    : {uni.ruta_privada}")
+    print(f"  RSA publica    : {uni.ruta_publica}")
+    print(f"  Firma privada  : {uni.ruta_firma_privada}")
+    print(f"  Firma publica  : {uni.ruta_firma_publica}")
+    print(f"  Huella de firma: {huella}")
+    print()
+    print("GUARDE la llave privada SOLO en el equipo institucional.")
+    print("Si define la variable PNFPY_CLAVE_UC, las llaves se guardan cifradas.")
+    return 0
+
+
+def _cmd_carga_docente_ver(args: argparse.Namespace) -> int:
+    from core import carga_docente as CD
+    try:
+        resumen = CD.resumen_sobre(args.archivo)
+    except Exception as e:
+        print(f"No se pudo leer el sobre: {e}")
+        return 1
+    print("SOBRE DE CARGA DOCENTE (datos publicos, sin clave)")
+    print(f"  Id        : {resumen['id']}")
+    print(f"  Creado    : {resumen['creado']}")
+    print(f"  Estado    : {resumen['estado']}")
+    print(f"  Sede      : {resumen['sede']}")
+    print(f"  Periodo   : {resumen['periodo']}")
+    print(f"  Docente   : {resumen['docente']}")
+    print(f"  Secciones : {resumen['secciones']}")
+    print(f"  Abierto por el docente : {'si' if resumen['abierto_por_docente'] else 'no'}")
+    print(f"  Firmado por el docente : {'si' if resumen['firmado_por_docente'] else 'no'}")
+    return 0
+
+
+def _cmd_carga_docente_abrir(args: argparse.Namespace) -> int:
+    from core import carga_docente as CD
+    if not CD.CRYPTO_DISPONIBLE:
+        print("Falta la libreria 'cryptography'. Instalela con:")
+        print("    python -m pip install cryptography")
+        return 1
+    try:
+        password = args.password or _pedir_password(
+            confirmar=_es_primera_apertura(args.archivo))
+    except (ValueError, EOFError) as e:
+        print(f"ERROR: {e}")
+        return 1
+    if args.nueva_clave == "":
+        try:
+            args.nueva_clave = _pedir_password(confirmar=True)
+        except (ValueError, EOFError) as e:
+            print(f"ERROR: {e}")
+            return 1
+    confirmar = None
+    if args.confirmar:
+        confirmar = True
+    elif args.no_confirmar:
+        confirmar = False
+    respuesta = {}
+    if args.respuesta:
+        for par in args.respuesta:
+            if "=" not in par:
+                print(f"Formato invalido en --respuesta: {par!r} (CLAVE=VALOR)")
+                return 1
+            k, v = par.split("=", 1)
+            respuesta[k.strip()] = v.strip()
+    res = CD.abrir_carga(args.archivo, password,
+                         nueva_clave=args.nueva_clave,
+                         confirmar=confirmar, notas=args.notas,
+                         respuesta=respuesta or None,
+                         solo_lectura=args.solo_lectura,
+                         guardar_como=args.guardar_como,
+                         forzar=args.forzar)
+    print("OK:" if res.ok else "ERROR:", res.mensaje)
+    for a in res.avisos:
+        print("  AVISO: " + a)
+    if res.datos:
+        _imprimir_datos_carga(res.datos)
+    if res.escrito and res.ruta:
+        print(f"\nArchivo guardado: {res.ruta}")
+        print("Devuelvalo por correo a la universidad.")
+    return 0 if res.ok else 1
+
+
+def _cmd_carga_docente_leer(args: argparse.Namespace) -> int:
+    from core import carga_docente as CD
+    if not CD.CRYPTO_DISPONIBLE:
+        print("Falta la libreria 'cryptography'. Instalela con:")
+        print("    python -m pip install cryptography")
+        return 1
+    try:
+        password = args.password or _pedir_password()
+    except (ValueError, EOFError) as e:
+        print(f"ERROR: {e}")
+        return 1
+    res = CD.leer_carga_docente(args.archivo, password)
+    print("OK:" if res.ok else "ERROR:", res.mensaje)
+    for a in res.avisos:
+        print("  AVISO: " + a)
+    if res.datos:
+        _imprimir_datos_carga(res.datos)
+    return 0 if res.ok else 1
+
+
+def _cmd_carga_docente_leer_uc(args: argparse.Namespace) -> int:
+    """Lectura institucional: NO necesita la clave del docente."""
+    from core import carga_docente as CD
+    if not CD.CRYPTO_DISPONIBLE:
+        print("Falta la libreria 'cryptography'. Instalela con:")
+        print("    python -m pip install cryptography")
+        return 1
+    try:
+        res = CD.Universidad(llaves_dir=args.llaves).leer(args.archivo)
+    except Exception as e:
+        print(f"ERROR: {e}")
+        return 1
+    print("OK:" if res.ok else "ERROR:", res.mensaje)
+    for a in res.avisos:
+        print("  AVISO: " + a)
+    if res.datos:
+        _imprimir_datos_carga(res.datos)
+    return 0 if res.ok else 1
+
+
+def _cmd_carga_docente_importar(args: argparse.Namespace) -> int:
+    from core import carga_docente as CD
+    reg = Registro()
+    try:
+        ds = reg.cargar(args.sede)
+    except KeyError:
+        print(f"Sede desconocida: {args.sede}")
+        return 1
+    try:
+        lectura = CD.Universidad(llaves_dir=args.llaves).leer(args.archivo)
+    except Exception as e:
+        print(f"ERROR al leer el sobre: {e}")
+        return 1
+    if not lectura.ok:
+        print("ERROR:", lectura.mensaje)
+        for a in lectura.avisos:
+            print("  AVISO: " + a)
+        return 1
+    res = CD.importar_carga(ds, lectura, previa=not args.aplicar)
+    print("OK:" if res.ok else "ERROR:", res.mensaje)
+    for a in res.avisos:
+        print("  AVISO: " + a)
+    print("-" * 92)
+    print(f"{'CODIGO':<16}{'TUR':>4}{'SEC':>4}  {'ESTADO':<12} DOCENTE ANTERIOR -> NUEVO")
+    print("-" * 92)
+    for f in res.filas:
+        print(f"{f.codigo:<16}{f.turno:>4}{f.seccion:>4}  {f.estado:<12} "
+              f"{(f.nombre_anterior or 'sin docente')[:28]} -> "
+              f"{f.nombre_nuevo[:28]}")
+    for r in res.respaldos:
+        print(f"  Respaldo: {r}")
+    if not args.aplicar:
+        print("\nVISTA PREVIA: no se escribio nada. Use --aplicar para cargar.")
+    return 0 if res.ok else 1
+
+
+def _es_primera_apertura(ruta: str) -> bool:
+    from core import carga_docente as CD
+    try:
+        return CD.leer_sobre(ruta).get("llave_docente") is None
+    except Exception:
+        return False
+
+
+def _imprimir_datos_carga(datos: dict) -> None:
+    asignacion = datos.get("asignacion") or {}
+    sede = (asignacion.get("sede") or {}).get("nombre", "")
+    docente = asignacion.get("docente") or {}
+    print("-" * 92)
+    print(f"ASIGNACION: {sede} - periodo {asignacion.get('periodo', '')}")
+    print(f"Docente   : {docente.get('nombre', '')} (C.I. {docente.get('id', '')})")
+    if docente.get("correo"):
+        print(f"Correo    : {docente.get('correo')}")
+    print(f"{'CODIGO':<16}{'T':>3}{'TUR':>4}{'SEC':>4}{'INSC':>6}  UC")
+    for s in asignacion.get("secciones") or []:
+        print(f"{s.get('codigo', ''):<16}{s.get('trayecto', ''):>3}"
+              f"{s.get('turno', ''):>4}{s.get('seccion', ''):>4}"
+              f"{s.get('inscritos', 0):>6}  {s.get('nombre', '')[:34]}")
+    respuesta = datos.get("respuesta") or {}
+    print(f"Confirmado: {'si' if respuesta.get('confirmado') else 'no'}")
+    if respuesta.get("contacto"):
+        print(f"Contacto  : {respuesta['contacto']}")
+    if datos.get("notas"):
+        print(f"Notas     : {datos['notas']}")
+
+
+# --------------------------------------------------------------------------- #
 #  GUI (selector de sede)
 # --------------------------------------------------------------------------- #
 def _gui() -> int:
@@ -582,6 +996,148 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--codigo", required=True)
     sp.add_argument("--periodo", required=True)
     sp.set_defaults(func=_cmd_anular)
+
+    # --- Alta de alumnos / inscripcion masiva ----------------------------- #
+    sp = sub.add_parser("alumno-alta",
+                        help="Da de alta un alumno en ALM (y CC) de una sede.")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--cedula", required=True)
+    sp.add_argument("--nombres", required=True)
+    sp.add_argument("--apellidos", required=True)
+    sp.add_argument("--sexo", required=True, choices=["M", "F", "m", "f"],
+                    help="M = masculino, F = femenino.")
+    sp.add_argument("--fecha-nacimiento", default=None,
+                    help="AAAA-MM-DD (o DD/MM/AAAA).")
+    sp.add_argument("--fecha-ingreso", default=None,
+                    help="AAAA-MM-DD (por defecto: hoy).")
+    sp.add_argument("--telefono1", default=None)
+    sp.add_argument("--telefono2", default=None)
+    sp.add_argument("--estado-civil", default=None)
+    sp.add_argument("--nacionalidad", default=None)
+    sp.add_argument("--estado", default=None, help="Estado de residencia.")
+    sp.add_argument("--municipio", default=None)
+    sp.add_argument("--direccion", default=None)
+    sp.add_argument("--lugar-nacimiento", default=None)
+    sp.add_argument("--pnf", default=None, help="Codigo del PNF (para CC.DBF).")
+    sp.add_argument("--turno", default=None, help="D / F / N (para CC.DBF).")
+    sp.add_argument("--sin-cc", action="store_true",
+                    help="No crear la fila en CC.DBF (solo ALM).")
+    sp.add_argument("--previa", action="store_true",
+                    help="Valida y muestra lo que haria SIN escribir.")
+    sp.set_defaults(func=_cmd_alumno_alta)
+
+    sp = sub.add_parser("alumno-actualizar",
+                        help="Corrige campos de la ficha de un alumno.")
+    sp.add_argument("cedula")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--campo", action="append", metavar="CAMPO=VALOR",
+                    help="Campo a corregir (repetible).")
+    sp.add_argument("--nombres", default=None)
+    sp.add_argument("--apellidos", default=None)
+    sp.add_argument("--telefono1", default=None)
+    sp.add_argument("--direccion", default=None)
+    sp.add_argument("--municipio", default=None)
+    sp.add_argument("--estado-residencia", dest="estado_residencia", default=None)
+    sp.add_argument("--lugar-nacimiento", dest="lugar_nacimiento", default=None)
+    sp.add_argument("--previa", action="store_true",
+                    help="Muestra los cambios SIN escribir.")
+    sp.set_defaults(func=_cmd_alumno_actualizar)
+
+    sp = sub.add_parser("inscribir-masivo",
+                        help="Inscribe un lote desde un CSV (cedula,codigo,...).")
+    sp.add_argument("archivo")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--periodo", default=None,
+                    help="Periodo por defecto si el CSV no trae columna 'periodo'.")
+    sp.add_argument("--forzar", action="store_true",
+                    help="Inscribe aunque la validacion avise.")
+    sp.add_argument("--previa", action="store_true",
+                    help="Valida el lote SIN escribir nada.")
+    sp.set_defaults(func=_cmd_inscribir_masivo)
+
+    sp = sub.add_parser("plantilla-inscripcion",
+                        help="Escribe una plantilla CSV para inscribir en lote.")
+    sp.add_argument("--destino", default=None)
+    sp.set_defaults(func=_cmd_plantilla_inscripcion)
+
+    # --- Docentes: asignacion y sobre cifrado ----------------------------- #
+    sp = sub.add_parser("docente-asignar",
+                        help="Asigna secciones a un docente y emite el sobre.")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--periodo", required=True)
+    sp.add_argument("--docente-id", dest="docente_id", required=True)
+    sp.add_argument("--docente-nombre", dest="docente_nombre", required=True)
+    sp.add_argument("--correo", default=None)
+    sp.add_argument("--telefono", default=None)
+    sp.add_argument("--abreviacion", default=None)
+    sp.add_argument("--seccion", action="append", metavar="CODIGO:TURNO:SECCION",
+                    help="Seccion a asignar (repetible).")
+    sp.add_argument("--destino", default=None,
+                    help="Ruta del sobre .pnfcarga a generar.")
+    sp.add_argument("--previa", action="store_true",
+                    help="Muestra la asignacion SIN escribir ni emitir.")
+    sp.set_defaults(func=_cmd_docente_asignar)
+
+    sp = sub.add_parser("docente-secciones",
+                        help="Secciones ya asignadas a un docente.")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--docente", required=True, help="Cedula del docente.")
+    sp.add_argument("--periodo", default=None)
+    sp.set_defaults(func=_cmd_docente_secciones)
+
+    sp = sub.add_parser("carga-docente-claves",
+                        help="Genera/verifica las llaves institucionales.")
+    sp.add_argument("--llaves", default=None,
+                    help="Carpeta de llaves (por defecto: pnfPY\\datos_institucionales\\llaves).")
+    sp.set_defaults(func=_cmd_carga_docente_claves)
+
+    sp = sub.add_parser("carga-docente-ver",
+                        help="Datos publicos del sobre (sin ninguna clave).")
+    sp.add_argument("archivo")
+    sp.set_defaults(func=_cmd_carga_docente_ver)
+
+    sp = sub.add_parser("carga-docente-abrir",
+                        help="Abre/edita el sobre como DOCENTE (con su clave).")
+    sp.add_argument("archivo")
+    sp.add_argument("--password", default=None,
+                    help="Clave del docente. Si se omite, se pide por teclado.")
+    sp.add_argument("--nueva-clave", dest="nueva_clave", nargs="?", const="",
+                    default=None, metavar="CLAVE",
+                    help="Cambia la clave (sin valor, la pide por teclado).")
+    sp.add_argument("--confirmar", action="store_true",
+                    help="Marca la asignacion como confirmada.")
+    sp.add_argument("--no-confirmar", dest="no_confirmar", action="store_true",
+                    help="Marca la asignacion como NO confirmada.")
+    sp.add_argument("--notas", default=None)
+    sp.add_argument("--respuesta", action="append", metavar="CLAVE=VALOR",
+                    help="Dato de respuesta (repetible).")
+    sp.add_argument("--solo-lectura", dest="solo_lectura", action="store_true",
+                    help="Solo muestra el contenido, sin reescribir el archivo.")
+    sp.add_argument("--guardar-como", dest="guardar_como", default=None)
+    sp.add_argument("--forzar", action="store_true",
+                    help="Acepta un cambio de identidad del docente.")
+    sp.set_defaults(func=_cmd_carga_docente_abrir)
+
+    sp = sub.add_parser("carga-docente-leer",
+                        help="Lee el sobre como DOCENTE (con su clave).")
+    sp.add_argument("archivo")
+    sp.add_argument("--password", default=None)
+    sp.set_defaults(func=_cmd_carga_docente_leer)
+
+    sp = sub.add_parser("carga-docente-leer-uc",
+                        help="Lee el sobre como UNIVERSIDAD (sin clave docente).")
+    sp.add_argument("archivo")
+    sp.add_argument("--llaves", default=None)
+    sp.set_defaults(func=_cmd_carga_docente_leer_uc)
+
+    sp = sub.add_parser("carga-docente-importar",
+                        help="Carga el sobre en SEA/DCT (universidad).")
+    sp.add_argument("archivo")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--llaves", default=None)
+    sp.add_argument("--aplicar", action="store_true",
+                    help="Escribe en los DBF (si se omite, solo vista previa).")
+    sp.set_defaults(func=_cmd_carga_docente_importar)
 
     # --- Carga de notas / respaldos -------------------------------------- #
     sp = sub.add_parser("generar-carga",
@@ -708,7 +1264,8 @@ def _proteger_codigos(argv: list[str]) -> list[str]:
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok in ("--codigo", "--registro", "--sede", "--destino") and i + 1 < len(argv):
+        if tok in ("--codigo", "--registro", "--sede", "--destino",
+                   "--seccion") and i + 1 < len(argv):
             out.append(f"{tok}={argv[i + 1]}")
             i += 2
             continue
