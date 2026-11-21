@@ -115,6 +115,52 @@ evento en `DATA\_multiusuario\eventos.log`; los comandos nuevos son
 
 ---
 
+## Pensumes y unidades curriculares
+
+Un **pensum** (plan de estudio) es un registro de `PNF.DBF` (código, nombre,
+créditos y títulos) más sus unidades curriculares en `UFO.DBF`. El código del
+PNF identifica el plan (`8EK2020`, `5B2011AA`, `5B2008PI`, …) y la `UFO_CLAVE`
+se forma automáticamente con `PNF_CODIGO` rellenado a 8 caracteres + el código
+de la UC (máximo 20).
+
+```powershell
+cd pnfPY
+
+# Consultar (no escriben nada)
+python pnf2.py pensum-listar --sede barinas
+python pnf2.py pensum-ucs --sede barinas --pnf 8EK2020
+
+# Crear un plan de estudio
+python pnf2.py pensum-alta --sede barinas --codigo 1ZZ2026 `
+    --nombre "P.N.F. EN PRUEBA" --uc-tsu 110 --uc-ing 195 `
+    --titulo-ing "INGENIERO DE PRUEBA" --previa
+
+# Corregir un plan (el código NO se puede cambiar)
+python pnf2.py pensum-actualizar --sede barinas --codigo 1ZZ2026 `
+    --campo nombre="P.N.F. EN PRUEBA 2026" --campo uc_tsu=112
+
+# Crear y editar unidades curriculares
+python pnf2.py uc-alta --sede barinas --pnf 1ZZ2026 --codigo Z-UC-001 `
+    --nombre "UNIDAD DE PRUEBA" --trayecto 1 --hta 3 --hti 2 --htt 5 --uc 4 --previa
+python pnf2.py uc-actualizar --sede barinas --pnf 1ZZ2026 --codigo Z-UC-001 `
+    --campo nombre="UNIDAD DE PRUEBA EDITADA" --campo hti=3 --campo htt=6
+```
+
+Campos admitidos en `pensum-actualizar`: `nombre`, `abreviacion`, `cargo`,
+`uc_ing`, `uc_tsu`, `titulo_tsu`, `titulo_ing`, `estado`.
+
+Campos admitidos en `uc-actualizar`: `nombre`, `trayecto`, `trayecto_letra`,
+`tramo`, `hta`, `hti`, `htt`, `semanas`, `uc`, `tipo`, `habilitada`,
+`preladora`, `socio`, `per`, `trama_carga`, `hmg_clave`.
+
+El trayecto numérico se convierte solo a su letra (`0→A`, `1→B`, `2→C`,
+`3→E`, `4→F`, `5→G`, `9→D`). El código del PNF y el de la UC son inmutables
+porque `INS`, `SEA` y `CC` los referencian: para cambiarlos hay que dar de alta
+uno nuevo. Si `HTA + HTI` no coincide con `HTT`, el comando avisa pero permite
+la escritura (hay un caso así en los datos legados).
+
+---
+
 ## Regenerar el repositorio
 
 ```powershell

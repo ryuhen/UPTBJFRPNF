@@ -23,6 +23,7 @@ from . import carga_notas
 from . import multiusuario
 from . import alumnos
 from . import carga_docente
+from . import pensum
 
 __all__ = [
     "Sede", "descubrir_sedes", "obtener_sede",
@@ -31,4 +32,5 @@ __all__ = [
     "Registro",
     "exportar_sede", "exportar_todas", "instalar_desde_zip", "ResultadoExport",
     "inscripcion", "carga_notas", "multiusuario", "alumnos", "carga_docente",
+    "pensum",
 ]

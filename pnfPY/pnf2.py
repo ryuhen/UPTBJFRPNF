@@ -918,6 +918,157 @@ def _imprimir_datos_carga(datos: dict) -> None:
 
 
 # --------------------------------------------------------------------------- #
+#  Pensumes (PNF.DBF) y unidades curriculares (UFO.DBF)
+# --------------------------------------------------------------------------- #
+def _campos_cli(pares: list[str] | None) -> dict:
+    """Convierte una lista de 'CAMPO=VALOR' en diccionario."""
+    out: dict = {}
+    for par in pares or []:
+        if "=" not in par:
+            raise ValueError(f"Formato invalido en --campo: {par!r} (use CAMPO=VALOR)")
+        clave, valor = par.split("=", 1)
+        out[clave.strip()] = valor.strip()
+    if not out:
+        raise ValueError("Indique al menos un --campo CAMPO=VALOR.")
+    return out
+
+
+def _imprimir_resultado_pensum(res) -> None:
+    print("OK:" if res.ok else "ERROR:", res.mensaje)
+    for d in res.detalle:
+        print("  - " + d)
+    if res.respaldo:
+        print(f"  Respaldo: {res.respaldo}")
+
+
+def _cmd_pensum_listar(args: argparse.Namespace) -> int:
+    from core import pensum as PE
+    reg = Registro()
+    ds = reg.cargar(args.sede)
+    filas = PE.listar_pensums(ds)
+    print(f"PENSUMES (planes de estudio) - {ds.sede.nombre}")
+    print("-" * 100)
+    print(f"{'CODIGO':<10}{'NOMBRE':<52}{'UC_TSU':>8}{'UC_ING':>8}{'UCS':>6}")
+    print("-" * 100)
+    for f in filas:
+        nombre = str(f.get("PNF_NOMBRE") or "")[:50]
+        print(f"{str(f.get('PNF_CODIGO') or ''):<10}{nombre:<52}"
+              f"{f.get('UC_TSU') or 0:>8}{f.get('UC_ING') or 0:>8}"
+              f"{len(PE.listar_ucs(ds, f.get('PNF_CODIGO'))):>6}")
+    print("-" * 100)
+    print(f"Total: {len(filas)} pensum(es)")
+    return 0
+
+
+def _cmd_pensum_alta(args: argparse.Namespace) -> int:
+    from core import pensum as PE
+    reg = Registro()
+    ds = reg.cargar(args.sede)
+    datos = {
+        "codigo": args.codigo,
+        "nombre": args.nombre,
+        "abreviacion": args.abreviacion,
+        "cargo": args.cargo,
+        "uc_ing": args.uc_ing,
+        "uc_tsu": args.uc_tsu,
+        "titulo_tsu": args.titulo_tsu,
+        "titulo_ing": args.titulo_ing,
+        "estado": args.estado,
+    }
+    res = PE.alta_pensum(ds, datos, previa=args.previa)
+    _imprimir_resultado_pensum(res)
+    if res.ok and args.previa:
+        print("\nQuite --previa para escribir en PNF.DBF.")
+        print("Luego agregue sus UCs con 'uc-alta --pnf %s ...'." % args.codigo.upper())
+    return 0 if res.ok else 1
+
+
+def _cmd_pensum_actualizar(args: argparse.Namespace) -> int:
+    from core import pensum as PE
+    reg = Registro()
+    ds = reg.cargar(args.sede)
+    try:
+        cambios = _campos_cli(args.campo)
+    except ValueError as e:
+        print(f"ERROR: {e}")
+        return 1
+    res = PE.actualizar_pensum(ds, args.codigo, cambios, previa=args.previa)
+    _imprimir_resultado_pensum(res)
+    return 0 if res.ok else 1
+
+
+def _cmd_pensum_ucs(args: argparse.Namespace) -> int:
+    from core import pensum as PE
+    reg = Registro()
+    ds = reg.cargar(args.sede)
+    filas = PE.listar_ucs(ds, args.pnf)
+    titulo = f"UNIDADES CURRICULARES - {ds.sede.nombre}"
+    if args.pnf:
+        titulo += f" - PNF {args.pnf.upper()}"
+    print(titulo)
+    print("-" * 110)
+    print(f"{'CODIGO':<22}{'TR':>3}{'TRAM':>5}{'UC':>4}{'HTA':>5}{'HTI':>5}"
+          f"{'HTT':>5}{'TIPO':>6}  NOMBRE")
+    print("-" * 110)
+    for f in filas:
+        print(f"{str(f.get('CODIGO') or ''):<22}"
+              f"{str(f.get('TRAYECTO') or ''):>3}"
+              f"{str(f.get('TRAMO') or ''):>5}"
+              f"{f.get('UC') or 0:>4}{f.get('HTA') or 0:>5}"
+              f"{f.get('HTI') or 0:>5}{f.get('HTT') or 0:>5}"
+              f"{str(f.get('TIPO') or ''):>6}  {str(f.get('UFO_NOMBRE') or '')[:50]}")
+    print("-" * 110)
+    print(f"Total: {len(filas)} UC(s)")
+    return 0
+
+
+def _cmd_uc_alta(args: argparse.Namespace) -> int:
+    from core import pensum as PE
+    reg = Registro()
+    ds = reg.cargar(args.sede)
+    datos = {
+        "pnf_codigo": args.pnf,
+        "codigo": args.codigo,
+        "nombre": args.nombre,
+        "trayecto": args.trayecto,
+        "trayecto_letra": args.trayecto_letra,
+        "tramo": args.tramo,
+        "hta": args.hta,
+        "hti": args.hti,
+        "htt": args.htt,
+        "semanas": args.semanas,
+        "uc": args.uc,
+        "tipo": args.tipo,
+        "habilitada": args.habilitada,
+        "preladora": args.preladora,
+        "socio": args.socio,
+        "per": args.per,
+        "trama_carga": args.trama_carga,
+        "hmg_clave": args.hmg_clave,
+    }
+    res = PE.alta_uc(ds, datos, previa=args.previa)
+    _imprimir_resultado_pensum(res)
+    if res.ok and args.previa:
+        print("\nQuite --previa para escribir en UFO.DBF.")
+    return 0 if res.ok else 1
+
+
+def _cmd_uc_actualizar(args: argparse.Namespace) -> int:
+    from core import pensum as PE
+    reg = Registro()
+    ds = reg.cargar(args.sede)
+    try:
+        cambios = _campos_cli(args.campo)
+    except ValueError as e:
+        print(f"ERROR: {e}")
+        return 1
+    res = PE.actualizar_uc(ds, args.pnf, args.codigo, cambios,
+                           previa=args.previa)
+    _imprimir_resultado_pensum(res)
+    return 0 if res.ok else 1
+
+
+# --------------------------------------------------------------------------- #
 #  GUI (selector de sede)
 # --------------------------------------------------------------------------- #
 def _gui() -> int:
@@ -1139,6 +1290,85 @@ def _parser() -> argparse.ArgumentParser:
                     help="Escribe en los DBF (si se omite, solo vista previa).")
     sp.set_defaults(func=_cmd_carga_docente_importar)
 
+    # --- Pensumes y unidades curriculares -------------------------------- #
+    sp = sub.add_parser("pensum-listar",
+                        help="Lista los planes de estudio (PNF.DBF).")
+    sp.add_argument("--sede", required=True)
+    sp.set_defaults(func=_cmd_pensum_listar)
+
+    sp = sub.add_parser("pensum-alta",
+                        help="Da de alta un plan de estudio en PNF.DBF.")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--codigo", required=True, help="Codigo del PNF (3 a 8 caracteres).")
+    sp.add_argument("--nombre", required=True)
+    sp.add_argument("--abreviacion", default=None)
+    sp.add_argument("--cargo", default=None)
+    sp.add_argument("--uc-ing", dest="uc_ing", default=None,
+                    help="Creditos requeridos para ingresso.")
+    sp.add_argument("--uc-tsu", dest="uc_tsu", default=None,
+                    help="Creditos requeridos para TSU.")
+    sp.add_argument("--titulo-tsu", dest="titulo_tsu", default=None)
+    sp.add_argument("--titulo-ing", dest="titulo_ing", default=None)
+    sp.add_argument("--estado", nargs="?", const="1", default=None,
+                    help="1/0, si/no (por defecto 0, como el legado).")
+    sp.add_argument("--previa", action="store_true",
+                    help="Valida y muestra SIN escribir.")
+    sp.set_defaults(func=_cmd_pensum_alta)
+
+    sp = sub.add_parser("pensum-actualizar",
+                        help="Corrige campos de un plan (el codigo es fijo).")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--codigo", required=True)
+    sp.add_argument("--campo", action="append", metavar="CAMPO=VALOR",
+                    help="Repetible: nombre, abreviacion, uc_ing, uc_tsu, "
+                         "titulo_tsu, titulo_ing, estado.")
+    sp.add_argument("--previa", action="store_true")
+    sp.set_defaults(func=_cmd_pensum_actualizar)
+
+    sp = sub.add_parser("pensum-ucs",
+                        help="Lista las UCs de UFO.DBF (todas o de un PNF).")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--pnf", default=None)
+    sp.set_defaults(func=_cmd_pensum_ucs)
+
+    sp = sub.add_parser("uc-alta",
+                        help="Da de alta una unidad curricular en UFO.DBF.")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--pnf", required=True, help="Codigo del pensum al que pertenece.")
+    sp.add_argument("--codigo", required=True)
+    sp.add_argument("--nombre", required=True)
+    sp.add_argument("--trayecto", default="0", help="0,1,2,3,4,5 o 9.")
+    sp.add_argument("--trayecto-letra", dest="trayecto_letra", default=None,
+                    help="Se deriva de --trayecto si se omite.")
+    sp.add_argument("--tramo", default="1")
+    sp.add_argument("--hta", default="0", help="Horas teoricas.")
+    sp.add_argument("--hti", default="0", help="Horas practicas.")
+    sp.add_argument("--htt", default="0", help="Horas totales.")
+    sp.add_argument("--semanas", default="36")
+    sp.add_argument("--uc", default="3", help="Unidades de credito.")
+    sp.add_argument("--tipo", default="C", help="C, P, A o T.")
+    sp.add_argument("--habilitada", nargs="?", const="1", default=None)
+    sp.add_argument("--preladora", nargs="?", const="1", default=None)
+    sp.add_argument("--socio", nargs="?", const="1", default=None)
+    sp.add_argument("--per", nargs="?", const="1", default=None)
+    sp.add_argument("--trama-carga", dest="trama_carga", default="3")
+    sp.add_argument("--hmg-clave", dest="hmg_clave", default=None)
+    sp.add_argument("--previa", action="store_true",
+                    help="Valida y muestra SIN escribir.")
+    sp.set_defaults(func=_cmd_uc_alta)
+
+    sp = sub.add_parser("uc-actualizar",
+                        help="Corrige una UC (codigo y PNF son fijos).")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--pnf", required=True)
+    sp.add_argument("--codigo", required=True)
+    sp.add_argument("--campo", action="append", metavar="CAMPO=VALOR",
+                    help="Repetible: nombre, trayecto, tramo, hta, hti, htt, "
+                         "semanas, uc, tipo, habilitada, preladora, socio, per, "
+                         "trama_carga, hmg_clave.")
+    sp.add_argument("--previa", action="store_true")
+    sp.set_defaults(func=_cmd_uc_actualizar)
+
     # --- Carga de notas / respaldos -------------------------------------- #
     sp = sub.add_parser("generar-carga",
                         help="Genera planilla .xlsx cifrada para un docente/UC.")
@@ -1265,7 +1495,7 @@ def _proteger_codigos(argv: list[str]) -> list[str]:
     while i < len(argv):
         tok = argv[i]
         if tok in ("--codigo", "--registro", "--sede", "--destino",
-                   "--seccion") and i + 1 < len(argv):
+                   "--seccion", "--pnf") and i + 1 < len(argv):
             out.append(f"{tok}={argv[i + 1]}")
             i += 2
             continue
