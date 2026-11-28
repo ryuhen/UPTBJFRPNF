@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .data_store import DataStore, Inscripcion
+from .data_store import DataStore, Estudiante, Inscripcion
 
 NOTA_MIN = 12
 NOTA_MIN_PROYECTO = 16
@@ -58,7 +58,7 @@ class Resumen:
 @dataclass
 class Historial:
     cedula: str
-    estudiante: object | None
+    estudiante: Estudiante | None
     carrera: str
     items: list[UCItem] = field(default_factory=list)
     por_trayecto: dict[str, Resumen] = field(default_factory=dict)

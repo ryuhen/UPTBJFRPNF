@@ -161,6 +161,37 @@ la escritura (hay un caso así en los datos legados).
 
 ---
 
+## Revisión de notas
+
+La pestaña **Revisión de notas** de `python pnf2.py` (sin argumentos) compara
+el `INS####.DBF` de un corte con la planilla cifrada del docente **sin escribir
+nada**. Muestra nota actual, nota de la planilla, asistencia y el estado de cada
+fila (`OK`, `nota diferente`, `sin nota`, `sin inscripción`, `duplicado`, `UC no
+existe`), más el promedio ponderado del corte. Al hacer doble clic en una fila
+se abre el historial de ese estudiante.
+
+También funciona por consola:
+
+```powershell
+cd pnfPY
+python pnf2.py revision-notas --sede barinas --periodo 2025
+python pnf2.py revision-notas --sede barinas --planilla "C:\ruta\planilla.xlsx" `
+    --csv "C:\ruta\revision.csv"
+```
+
+Para **grabar** las notas revisadas se usa el flujo ya existente, que sigue
+pidiendo vista previa y haciendo respaldo antes de escribir:
+
+```powershell
+python pnf2.py importar-carga "C:\ruta\planilla.xlsx" --sede barinas --previa
+python pnf2.py importar-carga "C:\ruta\planilla.xlsx" --sede barinas
+```
+
+`NOTA` es un campo `N6.2`, así que los decimales (por ejemplo `14.75`) se
+conservan tanto en la revisión como en la importación.
+
+---
+
 ## Regenerar el repositorio
 
 ```powershell

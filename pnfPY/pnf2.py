@@ -34,6 +34,7 @@ from core import inscripcion as INS
 from core import carga_notas as CN
 from core import historial as H
 from core import multiusuario as MU
+from core import revision_notas as RV
 
 
 # --------------------------------------------------------------------------- #
@@ -310,8 +311,9 @@ def _cmd_importar_carga(args: argparse.Namespace) -> int:
         print(f"{'CEDULA':<12}{'NOTA':>6}{'ANT':>6}{'ASIS':>6}  ESTADO / ESTUDIANTE")
         print("-" * 74)
         for f in res.filas:
-            nota = "-" if f["nota"] is None else f"{f['nota']:.0f}"
-            ant = "-" if f["nota_anterior"] in (None, "") else str(f["nota_anterior"])
+            nota = "-" if f["nota"] is None else f"{f['nota']:.2f}"
+            ant = ("-" if f["nota_anterior"] in (None, "")
+                   else f"{float(f['nota_anterior']):.2f}")
             asis = "-" if f["asistencia"] is None else f"{f['asistencia']:.0f}"
             estado = "OK " if (f["encontrado"] and f["nota"] is not None) else "omite"
             print(f"{f['cedula']:<12}{nota:>6}{ant:>6}{asis:>6}  {estado:<5} {f['nombre'][:34]}")
@@ -320,6 +322,37 @@ def _cmd_importar_carga(args: argparse.Namespace) -> int:
             print("VISTA PREVIA: no se escribio nada. Repita el comando sin")
             print("--previa para cargar las notas.")
     return 0 if res.ok else 1
+
+
+def _cmd_revision_notas(args: argparse.Namespace) -> int:
+    """Muestra el estado de las notas de un corte (SOLO LECTURA)."""
+    reg = Registro()
+    ds = reg.cargar(args.sede)
+    res = RV.revisar(
+        ds, periodo=args.periodo, codigo=args.codigo,
+        planilla=args.planilla, password=args.password,
+    )
+    print("OK:" if res.ok else "ERROR:", res.mensaje)
+    if not res.ok:
+        return 1
+    if res.filas:
+        print()
+        print(f"{'CEDULA':<12}{'UC':<20}{'NOTA DBF':>10}{'PLANILLA':>10}"
+              f"{'ASIS':>6}  ESTADO / ESTUDIANTE")
+        print("-" * 104)
+        for f in res.filas:
+            nd = "-" if f.nota_dbf is None else f"{f.nota_dbf:.2f}"
+            np = "-" if f.nota_planilla is None else f"{f.nota_planilla:.2f}"
+            asis = "-" if f.asistencia is None else f"{f.asistencia:.0f}"
+            print(f"{f.cedula:<12}{f.codigo[:20]:<20}{nd:>10}{np:>10}{asis:>6}  "
+                  f"{RV.ESTADOS.get(f.estado, f.estado):<24} {f.estudiante[:30]}")
+        print("-" * 104)
+    print()
+    print(RV.resumen_texto(res))
+    if args.csv:
+        RV.exportar_csv(res, args.csv)
+        print(f"\nCSV escrito: {args.csv}")
+    return 0
 
 
 def _cmd_respaldar(args: argparse.Namespace) -> int:
@@ -1394,6 +1427,21 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--previa", action="store_true",
                     help="Muestra las notas que se cargaran SIN escribir nada.")
     sp.set_defaults(func=_cmd_importar_carga)
+
+    sp = sub.add_parser("revision-notas",
+                        help="Revisa notas del INS vs. una planilla (SOLO LECTURA).")
+    sp.add_argument("--sede", required=True)
+    sp.add_argument("--periodo", default=None,
+                    help="Periodo a revisar (ej. 2025, 2025P). Por defecto el ultimo.")
+    sp.add_argument("--codigo", default=None,
+                    help="Codigo de UC a filtrar (opcional).")
+    sp.add_argument("--planilla", default=None,
+                    help="Planilla .xlsx cifrada del docente (opcional).")
+    sp.add_argument("--password", default=None,
+                    help="Clave de la planilla si el sistema no puede abrirla.")
+    sp.add_argument("--csv", default=None,
+                    help="Escribe la revision en este CSV (opcional).")
+    sp.set_defaults(func=_cmd_revision_notas)
 
     sp = sub.add_parser("respaldar",
                         help="Genera un .zip cifrado (AES) con los DBF de una sede.")

@@ -493,30 +493,22 @@ def importar_planilla(
     if not os.path.isfile(ruta):
         return ResultadoCarga(False, f"No existe el archivo: {ruta}")
 
-    tmp = None
     try:
-        wb, tmp = _abrir_planilla(ds, ruta, password)
-        ws = wb.active
-
-        # Localizar la fila de encabezados (la que contiene 'CEDULA')
-        fila_header = None
-        for row in ws.iter_rows(min_row=1, max_row=30):
-            for cell in row:
-                if str(cell.value).strip().upper() == "CEDULA":
-                    fila_header = cell.row
-                    break
-            if fila_header:
-                break
-        if fila_header is None:
-            return ResultadoCarga(False, "No se encontro la columna CEDULA en la planilla.")
-
-        # Contexto (UC/periodo) desde la cabecera
-        ctx = {}
-        for row in ws.iter_rows(min_row=1, max_row=fila_header):
-            vals = [c.value for c in row if c.value is not None]
-            if len(vals) >= 2:
-                etiqueta = str(vals[0]).strip().lower()
-                ctx[etiqueta] = vals[1]
+        # El .xlsx se lee COMPLETO en memoria y el temporal se borra ANTES de
+        # abrir el DBF para escribir: asi no queda ninguna copia descifrada en
+        # disco si algo falla mas adelante.
+        lectura, tmp = _leer_planilla(ds, ruta, password)
+        try:
+            if lectura is None:
+                return ResultadoCarga(
+                    False, "No se encontro la columna CEDULA en la planilla.")
+            ctx, cols, filas = lectura
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
         codigo = _extraer_codigo(str(ctx.get("unidad curricular", "")))
         periodo = periodo or str(ctx.get("periodo", "")).strip()
@@ -530,12 +522,6 @@ def importar_planilla(
             return ResultadoCarga(
                 False, "No se pudo determinar la UC o el periodo desde la planilla.")
 
-        # Localizar columnas
-        cols = {}
-        for cell in ws[fila_header]:
-            h = str(cell.value).strip().upper()
-            if h in ("CEDULA", "ESTUDIANTE", "NOTA", "ASISTENCIA", "OBSERVACION"):
-                cols[h] = cell.column
         if "CEDULA" not in cols or "NOTA" not in cols:
             return ResultadoCarga(False, "Faltan columnas CEDULA/NOTA.")
 
@@ -543,103 +529,186 @@ def importar_planilla(
         if not ins_path:
             return ResultadoCarga(False, f"No existe INS{periodo}.DBF en la sede.")
 
-        # Actualizar filas del DBF
-        from .inscripcion import _dbf_header_info
-        tabla = dbf_reader.read_dbf(ins_path)
-        f_nota = tabla.get_field("NOTA")
-        f_asis = tabla.get_field("ASISTENCIA")
-        _n, hlen, rlen = _dbf_header_info(ins_path)
+        # _escribir_notas devuelve None si escribio, o el ResultadoCarga que
+        # debe devolverse cuando hubo un problema previo.
+        fallo = _escribir_notas(ins_path, filas, codigo, previa)
+        if fallo is not None:
+            return fallo
 
-        actualizados, omitidos = 0, 0
-        leidas: list[dict] = []
-        with open(ins_path, "r+b") as fh:
-            for row in ws.iter_rows(min_row=fila_header + 1):
-                ced = row[cols["CEDULA"] - 1].value
-                if ced is None:
-                    continue
-                ced = str(ced).strip()
-                if not ced.isdigit():
-                    continue
-                nota = row[cols["NOTA"] - 1].value if "NOTA" in cols else None
-                asis = row[cols["ASISTENCIA"] - 1].value if "ASISTENCIA" in cols else None
-                nombre = (row[cols["ESTUDIANTE"] - 1].value
-                          if "ESTUDIANTE" in cols else "")
-                nota_v = None
-                if nota not in (None, ""):
-                    try:
-                        nota_v = float(str(nota).replace(",", "."))
-                    except ValueError:
-                        nota_v = None
-                asis_v = None
-                if asis not in (None, ""):
-                    try:
-                        asis_v = float(str(asis).replace(",", "."))
-                    except ValueError:
-                        asis_v = None
-
-                # Buscar la fila de la inscripcion
-                idx = None
-                anterior = None
-                for i, rr in enumerate(tabla.rows):
-                    if (str(rr.get("A_ID")).strip() == ced
-                            and str(rr.get("CODIGO")).strip() == codigo):
-                        idx = i
-                        anterior = rr.get("NOTA")
-                        break
-
-                # Registrar para la vista previa (siempre)
-                leidas.append({
-                    "cedula": ced,
-                    "nombre": str(nombre or ""),
-                    "nota": nota_v,
-                    "nota_anterior": anterior,
-                    "asistencia": asis_v,
-                    "encontrado": idx is not None,
-                })
-
-                if idx is None or nota_v is None:
-                    omitidos += 1
-                    continue
-
-                if previa:
-                    # Solo vista previa: no se escribe nada.
-                    continue
-
-                fh.seek(hlen + idx * rlen + f_nota.offset)
-                fh.write(str(int(nota_v)).rjust(f_nota.length).encode("latin-1"))
-                if asis_v is not None and f_asis is not None:
-                    fh.seek(hlen + idx * rlen + f_asis.offset)
-                    fh.write(str(int(asis_v)).rjust(f_asis.length).encode("latin-1"))
-                actualizados += 1
-
+        sin_nota = sum(1 for f in filas if f["nota"] is None)
+        no_encontrado = sum(1 for f in filas if not f["encontrado"])
         if previa:
             return ResultadoCarga(
                 True,
-                f"VISTA PREVIA: {len(leidas)} filas leidas, "
-                f"{len(leidas) - omitidos} notas listas para cargar, "
-                f"{omitidos} omitidas. No se escribio nada.",
-                ruta=ruta, filas=leidas, previa=True,
+                f"VISTA PREVIA: {len(filas)} filas leidas, "
+                f"{len(filas) - sin_nota} con nota, {sin_nota} sin nota, "
+                f"{no_encontrado} sin inscripcion. No se escribio nada.",
+                ruta=ruta, filas=filas, previa=True,
             )
 
         # Refrescar memoria
-        ds.cargado = False
-        ds.ins.clear()
-        ds.periodos.clear()
-        ds.cargar()
+        ds.refrescar()
 
         return ResultadoCarga(
             True,
-            f"Notas importadas: {actualizados}. Omitidas: {omitidos}.",
-            ruta=ruta, filas=leidas,
+            f"Notas importadas: {len(filas) - sin_nota}. "
+            f"Sin nota (no se tocan): {sin_nota}. "
+            f"Sin inscripcion encontrada: {no_encontrado}.",
+            ruta=ruta, filas=filas,
         )
     except Exception as e:
         return ResultadoCarga(False, f"Error al importar: {e}")
+
+
+def _leer_planilla(
+    ds: DataStore, ruta: str, password: str | None,
+) -> tuple[tuple[dict, dict, list[dict]] | None, str | None]:
+    """Abre el .xlsx, extrae (contexto, columnas, filas) y devuelve el temporal.
+
+    El llamador es responsable de borrar el temporal devuelto.
+    """
+    wb, tmp = _abrir_planilla(ds, ruta, password)
+    try:
+        ws = wb.active
+        fila_header = _leer_cabecera(ws)
+        if fila_header is None:
+            return None, tmp
+        ctx = _leer_contexto(ws, fila_header)
+        cols = _mapear_columnas(ws, fila_header)
+        filas = _leer_filas(ws, cols, fila_header)
+        return (ctx, cols, filas), tmp
     finally:
-        if tmp:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        try:
+            wb.close()
+        except Exception:  # pragma: no cover - openpyxl opcional
+            pass
+
+
+def _leer_cabecera(ws) -> int | None:
+    """Fila (1-based) de la cabecera: la primera que contiene 'CEDULA'."""
+    for row in ws.iter_rows(min_row=1, max_row=30):
+        for cell in row:
+            if str(cell.value).strip().upper() == "CEDULA":
+                return cell.row
+    return None
+
+
+def _leer_contexto(ws, fila_header: int) -> dict:
+    """Pares etiqueta -> valor de la cabecera (UC, periodo, sede, docente...)."""
+    ctx: dict = {}
+    for row in ws.iter_rows(min_row=1, max_row=fila_header):
+        vals = [c.value for c in row if c.value is not None]
+        if len(vals) >= 2:
+            ctx[str(vals[0]).strip().lower()] = vals[1]
+    return ctx
+
+
+def _mapear_columnas(ws, fila_header: int) -> dict[str, int]:
+    """Nombre (MAYUSCULAS) -> indice de columna (1-based) de la cabecera."""
+    cols: dict[str, int] = {}
+    for cell in ws[fila_header]:
+        h = str(cell.value).strip().upper()
+        if h in ("CEDULA", "ESTUDIANTE", "NOTA", "ASISTENCIA", "OBSERVACION"):
+            cols[h] = cell.column
+    return cols
+
+
+def _numero(v) -> float | None:
+    """Convierte una celda a float aceptando coma decimal; None si esta vacia."""
+    if v in (None, ""):
+        return None
+    try:
+        return float(str(v).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+
+
+def _leer_filas(ws, cols: dict[str, int], fila_header: int) -> list[dict]:
+    """Filas de la planilla como dicts (cedula, nombre, nota, asistencia).
+
+    Solo se devuelven las filas con una cedula numerica. `encontrado` se
+    rellena mas tarde en `_escribir_notas`.
+    """
+    filas: list[dict] = []
+    for row in ws.iter_rows(min_row=fila_header + 1):
+        ced = row[cols["CEDULA"] - 1].value
+        if ced is None:
+            continue
+        ced = str(ced).strip()
+        if not ced.isdigit():
+            continue
+        filas.append({
+            "cedula": ced,
+            "nombre": str(row[cols["ESTUDIANTE"] - 1].value or "") if "ESTUDIANTE" in cols else "",
+            "nota": _numero(row[cols["NOTA"] - 1].value) if "NOTA" in cols else None,
+            "asistencia": (_numero(row[cols["ASISTENCIA"] - 1].value)
+                           if "ASISTENCIA" in cols else None),
+            "encontrado": False,
+            "nota_anterior": None,
+        })
+    return filas
+
+
+def _escribir_notas(ins_path: str, filas: list[dict], codigo: str,
+                    previa: bool) -> ResultadoCarga | None:
+    """Escribe NOTA/ASISTENCIA en el INS####.DBF (salvo en vista previa).
+
+    Devuelve None si todo fue bien (o si solo era una vista previa) y un
+    ResultadoCarga con el error en caso contrario.
+    """
+    from .inscripcion import _dbf_header_info
+
+    # keep_deleted=True: el indice de tabla.rows debe ser el INDICE FISICO
+    # del registro (incluye los borrados), porque se escribe con
+    # seek(hlen + idx*rlen). Si se filtraran los borrados, la nota caeria
+    # en la fila de otro estudiante.
+    tabla = dbf_reader.read_dbf(ins_path, keep_deleted=True)
+    f_nota = tabla.get_field("NOTA")
+    f_asis = tabla.get_field("ASISTENCIA")
+    n, hlen, rlen = _dbf_header_info(ins_path)
+    if len(tabla.rows) != n:
+        return ResultadoCarga(
+            False,
+            f"Inconsistencia en {os.path.basename(ins_path)}: la cabecera "
+            f"declara {n} registros y se leyeron {len(tabla.rows)}. "
+            f"No se escribio nada (use el respaldo o revise el DBF).",
+        )
+    if f_nota is None:
+        return ResultadoCarga(
+            False,
+            f"No existe el campo NOTA en {os.path.basename(ins_path)}. "
+            f"No se escribio nada.",
+        )
+
+    # Respaldar ANTES de tocar el INS (NOTA es N6.2: se pierde el formato si
+    # se escribe a mano). Solo si hay algo que escribir y no es vista previa.
+    if not previa and any(f["nota"] is not None for f in filas):
+        INS._respaldo(ins_path, "importar_notas")
+
+    # Indice de inscripciones vivas: (cedula, codigo) -> (indice fisico, fila)
+    vivos: dict[str, int] = {}
+    for i, rr in enumerate(tabla.rows):
+        if rr.get("_DELETED"):
+            continue
+        if str(rr.get("CODIGO")).strip() != codigo:
+            continue
+        vivos.setdefault(str(rr.get("A_ID")).strip(), i)
+
+    with open(ins_path, "r+b") as fh:
+        for f in filas:
+            idx = vivos.get(f["cedula"])
+            if idx is None:
+                continue
+            f["encontrado"] = True
+            f["nota_anterior"] = tabla.rows[idx].get("NOTA")
+            if previa or f["nota"] is None:
+                continue
+            fh.seek(hlen + idx * rlen + f_nota.offset)
+            fh.write(INS._fmt_field(f["nota"], f_nota))
+            if f["asistencia"] is not None and f_asis is not None:
+                fh.seek(hlen + idx * rlen + f_asis.offset)
+                fh.write(INS._fmt_field(f["asistencia"], f_asis))
+    return None
 
 
 def _extraer_codigo(texto: str) -> str:

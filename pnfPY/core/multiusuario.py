@@ -49,7 +49,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from . import dbf_reader
-from .inscripcion import _dbf_header_info, _fmt_field
+from .inscripcion import _dbf_header_info, append_registro
 from .sedes import Sede
 
 
@@ -424,6 +424,7 @@ class ResultadoAplicacion:
     omitidas: int = 0
     anuladas: int = 0
     cupos: int = 0
+    errores: int = 0
     detalle: list[str] = field(default_factory=list)
 
 
@@ -462,22 +463,6 @@ def _marcar_aplicada(sede: Sede, tanda: RegistroTemporal,
     _escribir_json(archivo, aplicados)
 
 
-def _agregar_fila(path: str, valores: dict) -> bool:
-    """Append puro: NO reescribe el archivo, solo anade al final."""
-    tabla = dbf_reader.read_dbf(path)
-    n, hlen, rlen = _dbf_header_info(path)
-    buf = bytearray(rlen)
-    buf[0:1] = b" "
-    for fld in tabla.fields:
-        buf[fld.offset:fld.offset + fld.length] = _fmt_field(valores.get(fld.name), fld)
-    with open(path, "r+b") as fh:
-        fh.seek(hlen + n * rlen)
-        fh.write(bytes(buf))
-        fh.seek(4)
-        fh.write(struct.pack("<I", n + 1))
-    return True
-
-
 def _existe_inscripcion(path: str, cedula: str, codigo: str) -> int | None:
     tabla = dbf_reader.read_dbf(path, keep_deleted=True,
                                fields={"A_ID", "CODIGO"})
@@ -500,6 +485,56 @@ def _borrar_por_comprobante(path: str, cedula: str, codigo: str) -> bool:
     return True
 
 
+def _aplicar_inscripciones(sede: Sede, tanda: RegistroTemporal,
+                           ins_path: str, res: ResultadoAplicacion) -> None:
+    """Agrega al INS####.DBF las inscripciones pendientes de la tanda.
+
+    Omite duplicados (cedula+UC ya inscrita) y acumula cada resultado en `res`;
+    los errores de escritura no abortan el ciclo.
+    """
+    filas = tanda.inscripciones()
+    for f in filas:
+        ced = (f.get("A_ID") or "").strip()
+        cod = (f.get("CODIGO") or "").strip()
+        if not ced or not cod:
+            continue
+        if _existe_inscripcion(ins_path, ced, cod) is not None:
+            res.omitidas += 1
+            res.detalle.append(f"OMITIDA (ya inscrita): {ced} {cod}")
+            continue
+        valores = {c: f.get(c, "") for c in COL_INS}
+        try:
+            append_registro(ins_path, valores)
+        except Exception as e:
+            res.errores += 1
+            res.detalle.append(f"ERROR al agregar {ced} {cod}: {e}")
+            continue
+        res.agregadas += 1
+        res.detalle.append(f"AGREGADA: {ced} {cod} {f.get('TURNO','')}{f.get('SECCION','')}")
+
+
+def _aplicar_anulaciones(sede: Sede, tanda: RegistroTemporal,
+                         ins_path: str, res: ResultadoAplicacion) -> None:
+    """Anula (borrado logico) en el INS####.DBF las filas de ANULADAS.csv.
+
+    Los errores de escritura no abortan el ciclo.
+    """
+    for f in tanda.anuladas():
+        ced = (f.get("A_ID") or "").strip()
+        cod = (f.get("CODIGO") or "").strip()
+        if not ced or not cod:
+            continue
+        try:
+            anulada = _borrar_por_comprobante(ins_path, ced, cod)
+        except Exception as e:
+            res.errores += 1
+            res.detalle.append(f"ERROR al anular {ced} {cod}: {e}")
+            continue
+        if anulada:
+            res.anuladas += 1
+            res.detalle.append(f"ANULADA: {ced} {cod}")
+
+
 def aplicar_tanda(sede: Sede, tanda: RegistroTemporal,
                   usuario: str | None = None) -> ResultadoAplicacion:
     """Agrega a la sede las inscripciones/anulaciones de la tanda.
@@ -520,46 +555,41 @@ def aplicar_tanda(sede: Sede, tanda: RegistroTemporal,
         return ResultadoAplicacion(
             False, f"No existe INS{tanda.periodo}.DBF en {sede.nombre}.")
 
-    res = ResultadoAplicacion(True, "")
-    filas = tanda.inscripciones()
-    if filas:
+    # Un solo respaldo del INS cubre inscripciones Y anulaciones (antes habia
+    # respaldo solo si la tanda tenia altas; una tanda de solo bajas no tenia
+    # copia de seguridad).
+    if tanda.inscripciones() or tanda.anuladas():
         escribir_dbf(ins_path, f"tanda_{_slug(tanda.usuario)}")
 
-    for f in filas:
-        ced = (f.get("A_ID") or "").strip()
-        cod = (f.get("CODIGO") or "").strip()
-        if not ced or not cod:
-            continue
-        if _existe_inscripcion(ins_path, ced, cod) is not None:
-            res.omitidas += 1
-            res.detalle.append(f"OMITIDA (ya inscrita): {ced} {cod}")
-            continue
-        valores = {c: f.get(c, "") for c in COL_INS}
-        _agregar_fila(ins_path, valores)
-        res.agregadas += 1
-        res.detalle.append(f"AGREGADA: {ced} {cod} {f.get('TURNO','')}{f.get('SECCION','')}")
-
+    res = ResultadoAplicacion(True, "")
+    _aplicar_inscripciones(sede, tanda, ins_path, res)
     # Anulaciones (borrado logico) antes de ajustar contadores
-    for f in tanda.anuladas():
-        ced = (f.get("A_ID") or "").strip()
-        cod = (f.get("CODIGO") or "").strip()
-        if not ced or not cod:
-            continue
-        if _borrar_por_comprobante(ins_path, ced, cod):
-            res.anuladas += 1
-            res.detalle.append(f"ANULADA: {ced} {cod}")
+    _aplicar_anulaciones(sede, tanda, ins_path, res)
 
     # Contadores INSCRITOS: solo para las secciones tocadas por ESTA tanda se
     # recalcula INSCRITOS desde las inscripciones reales del INS####.DBF, asi
     # nunca queda descuadrado ni depende de sumar deltas a ciegas.
-    secciones: set[tuple[str, str, str]] = set()
-    for c in tanda.cupos():
-        secciones.add(((c.get("UFO_CLAVE") or "").strip(),
-                       (c.get("TURNO") or "").strip(),
-                       (c.get("SECCION") or "").strip()))
+    secciones = _secciones_tocadas(tanda)
     if secciones:
-        n_cupos = _recalcular_inscritos(sede, tanda.periodo, secciones)
-        res.cupos += n_cupos
+        try:
+            n_cupos = _recalcular_inscritos(sede, tanda.periodo, secciones)
+            res.cupos += n_cupos
+        except Exception as e:
+            res.errores += 1
+            res.detalle.append(f"ERROR al recalcular INSCRITOS: {e}")
+
+    if res.errores:
+        # La tanda quedo parcialmente aplicada: NO se marca como aplicada para
+        # que se pueda reintentar sin perder ni duplicar registros.
+        res.ok = False
+        res.mensaje = (f"Tanda de {tanda.usuario} aplicada PARCIALMENTE: "
+                       f"{res.agregadas} agregadas, {res.omitidas} omitidas, "
+                       f"{res.anuladas} anuladas, {res.errores} errores.")
+        _registrar_evento(sede.data_dir,
+                          f"tanda CON ERRORES de {tanda.usuario}: +{res.agregadas} "
+                          f"omitidas={res.omitidas} anuladas={res.anuladas} "
+                          f"errores={res.errores} por {quimico}")
+        return res
 
     _marcar_aplicada(sede, tanda, res)
     _registrar_evento(sede.data_dir,
@@ -570,6 +600,16 @@ def aplicar_tanda(sede: Sede, tanda: RegistroTemporal,
     res.mensaje = (f"Tanda de {tanda.usuario}: {res.agregadas} agregadas, "
                    f"{res.omitidas} omitidas, {res.anuladas} anuladas.")
     return res
+
+
+def _secciones_tocadas(tanda: RegistroTemporal) -> set[tuple[str, str, str]]:
+    """Secciones (UFO_CLAVE, TURNO, SECCION) que esta tanda modifica."""
+    out: set[tuple[str, str, str]] = set()
+    for c in tanda.cupos():
+        out.add(((c.get("UFO_CLAVE") or "").strip(),
+                 (c.get("TURNO") or "").strip(),
+                 (c.get("SECCION") or "").strip()))
+    return out
 
 
 #: Cache de la cuenta por seccion (se invalida al cambiar el INS del periodo)

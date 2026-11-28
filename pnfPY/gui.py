@@ -29,6 +29,7 @@ from core import exportar as EXP
 from core import historial as H
 from core import multiusuario as MU
 from core import inscripcion as INS
+from core import revision_notas as RV
 
 
 AZUL = "#1a3a6b"
@@ -45,6 +46,9 @@ class App(tk.Tk):
         self.reg: Registro | None = None
         self.ds = None            # DataStore de la sede activa
         self.entorno = None
+        # DataStore ya cargados por clave de sede: se reutilizan entre clicks
+        # en lugar de releer todos los DBF cada vez.
+        self._stores: dict[str, object] = {}
 
         self._construir_ui()
         self.after(100, self._detectar_entorno)
@@ -92,6 +96,8 @@ class App(tk.Tk):
         self.tab_buscar = ttk.Frame(self.nb, padding=8)
         self.nb.add(self.tab_info, text="Informacion de la sede")
         self.nb.add(self.tab_buscar, text="Historial de estudiante")
+        self.tab_rev = ttk.Frame(self.nb, padding=8)
+        self.nb.add(self.tab_rev, text="Revision de notas")
         self.tab_insc = ttk.Frame(self.nb, padding=8)
         self.nb.add(self.tab_insc, text="Inscripcion (varios usuarios)")
 
@@ -99,6 +105,7 @@ class App(tk.Tk):
 
         self._construir_tab_info()
         self._construir_tab_buscar()
+        self._construir_tab_rev()
         self._construir_tab_insc()
 
         # Log inferior
@@ -133,6 +140,163 @@ class App(tk.Tk):
         self.txt_resumen = tk.Text(self.tab_buscar, height=6, bg=GRIS,
                                    font=("Consolas", 9))
         self.txt_resumen.pack(fill="x", pady=(6, 0))
+
+    # ------------------------------------------------------------------ #
+    #  Pestana: revision de notas (solo lectura)
+    # ------------------------------------------------------------------ #
+    def _construir_tab_rev(self) -> None:
+        ttk.Label(
+            self.tab_rev,
+            text=("Compare lo que esta cargado en el INS####.DBF contra la "
+                  "planilla cifrada del docente. Esta pantalla SOLO LEE: para "
+                  "grabar use 'importar-carga' (vista previa y respaldo antes)."),
+            justify="left", wraplength=900,
+        ).pack(anchor="w", pady=(0, 8))
+
+        f = ttk.LabelFrame(self.tab_rev, text="Corte a revisar", padding=8)
+        f.pack(fill="x")
+
+        ttk.Label(f, text="Periodo:").grid(row=0, column=0, sticky="w")
+        self.var_periodo_rev = tk.StringVar()
+        ttk.Entry(f, textvariable=self.var_periodo_rev, width=10).grid(row=0, column=1)
+        ttk.Label(f, text="Codigo UC:").grid(row=0, column=2, sticky="w", padx=(12, 2))
+        self.var_cod_rev = tk.StringVar()
+        ttk.Entry(f, textvariable=self.var_cod_rev, width=20).grid(row=0, column=3)
+        ttk.Label(f, text="Clave planilla:").grid(row=0, column=4, sticky="w", padx=(12, 2))
+        self.var_clave_rev = tk.StringVar()
+        ttk.Entry(f, textvariable=self.var_clave_rev, width=14, show="*").grid(row=0, column=5)
+
+        ttk.Label(f, text="Planilla:").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.var_planilla_rev = tk.StringVar()
+        ttk.Entry(f, textvariable=self.var_planilla_rev, width=64,
+                  state="readonly").grid(row=1, column=1, columnspan=3,
+                                         sticky="w", pady=(6, 0))
+        ttk.Button(f, text="Elegir .xlsx...",
+                   command=self._on_elegir_planilla_rev).grid(
+                       row=1, column=4, padx=(6, 2), pady=(6, 0))
+        ttk.Button(f, text="Revisar", command=self._on_revisar).grid(
+            row=1, column=5, padx=(6, 0), pady=(6, 0))
+
+        cols = ("cedula", "estudiante", "codigo", "uc", "nota_dbf",
+                "nota_plan", "asis", "estado", "detalle")
+        self.tree_rev = ttk.Treeview(self.tab_rev, columns=cols, show="headings")
+        for c, titulo, ancho in (
+            ("cedula", "Cedula", 100), ("estudiante", "Estudiante", 190),
+            ("codigo", "Codigo UC", 125), ("uc", "Unidad Curricular", 210),
+            ("nota_dbf", "Nota DBF", 70), ("nota_plan", "Nota planilla", 85),
+            ("asis", "Asis.", 50), ("estado", "Estado", 150),
+            ("detalle", "Detalle", 210),
+        ):
+            self.tree_rev.heading(c, text=titulo)
+            self.tree_rev.column(c, width=ancho, anchor="center")
+        self.tree_rev.column("estudiante", anchor="w")
+        self.tree_rev.column("uc", anchor="w")
+        self.tree_rev.column("detalle", anchor="w")
+        self.tree_rev.tag_configure("ok", foreground="#1b7a2f")
+        self.tree_rev.tag_configure("alerta", foreground="#a33b00")
+        self.tree_rev.tag_configure("vacio", foreground="#666666")
+        self.tree_rev.pack(fill="both", expand=True, pady=(8, 0))
+        self.tree_rev.bind("<Double-1>", lambda _e: self._on_ver_historial_rev())
+
+        self.txt_resumen_rev = tk.Text(self.tab_rev, height=7, bg=GRIS,
+                                       font=("Consolas", 9))
+        self.txt_resumen_rev.pack(fill="x", pady=(6, 0))
+
+        barra = ttk.Frame(self.tab_rev)
+        barra.pack(fill="x", pady=(6, 0))
+        ttk.Button(barra, text="Exportar revision a CSV...",
+                   command=self._on_exportar_rev).pack(side="left")
+        ttk.Button(barra, text="Ver historial del estudiante",
+                   command=self._on_ver_historial_rev).pack(side="left", padx=6)
+
+        self._filas_rev: list[RV.FilaRevision] = []
+        self._res_rev: RV.ResultadoRevision | None = None
+
+    def _on_elegir_planilla_rev(self) -> None:
+        ruta = filedialog.askopenfilename(
+            title="Planilla cifrada del docente",
+            filetypes=(("Planillas Excel", "*.xlsx"), ("Todos los archivos", "*.*")),
+        )
+        if ruta:
+            self.var_planilla_rev.set(ruta)
+            self.var_periodo_rev.set("")
+            self.var_cod_rev.set("")
+
+    def _on_revisar(self) -> None:
+        if self.ds is None:
+            messagebox.showinfo("Revision de notas", "Primero seleccione una sede.")
+            return
+        for item in self.tree_rev.get_children():
+            self.tree_rev.delete(item)
+        self._filas_rev = []
+        self._res_rev = None
+        planilla = self.var_planilla_rev.get().strip() or None
+        try:
+            res = RV.revisar(
+                self.ds,
+                periodo=self.var_periodo_rev.get().strip() or None,
+                codigo=self.var_cod_rev.get().strip() or None,
+                planilla=planilla,
+                password=self.var_clave_rev.get().strip() or None,
+            )
+        except Exception as e:  # pragma: no cover - defensivo en la GUI
+            messagebox.showerror("Revision de notas", str(e))
+            return
+        if not res.ok:
+            messagebox.showerror("Revision de notas", res.mensaje)
+            return
+
+        self._res_rev = res
+        self._filas_rev = res.filas
+        alertas = {"diferente", "sin inscripcion", "sin nota en DBF",
+                   "sin nota en planilla", "duplicado"}
+        for f in res.filas:
+            nd = "-" if f.nota_dbf is None else f"{f.nota_dbf:.2f}"
+            np = "-" if f.nota_planilla is None else f"{f.nota_planilla:.2f}"
+            asis = "-" if f.asistencia is None else f"{f.asistencia:.0f}"
+            tag = ("ok" if f.estado == "ok" else
+                   "vacio" if f.estado in ("sin nota", "sin planilla") else "alerta")
+            self.tree_rev.insert(
+                "", "end",
+                values=(f.cedula, f.estudiante, f.codigo, f.uc, nd, np, asis,
+                        RV.ESTADOS.get(f.estado, f.estado), f.detalle),
+                tags=(tag,),
+            )
+        self.txt_resumen_rev.delete("1.0", "end")
+        self.txt_resumen_rev.insert("1.0", RV.resumen_texto(res))
+        if any(f.estado in alertas for f in res.filas):
+            self.log(f"[revision] {res.mensaje}")
+        self.var_periodo_rev.set(res.periodo)
+        self.var_cod_rev.set(res.codigo)
+
+    def _on_exportar_rev(self) -> None:
+        if self._res_rev is None:
+            messagebox.showinfo("Revision de notas", "Haga clic en 'Revisar' primero.")
+            return
+        ruta = filedialog.asksaveasfilename(
+            title="Guardar revision", defaultextension=".csv",
+            filetypes=(("CSV", "*.csv"), ("Todos los archivos", "*.*")),
+            initialfile=f"revision_{self._res_rev.periodo}.csv",
+        )
+        if not ruta:
+            return
+        try:
+            RV.exportar_csv(self._res_rev, ruta)
+        except OSError as e:
+            messagebox.showerror("Revision de notas", str(e))
+            return
+        self.log(f"[revision] CSV escrito: {ruta}")
+
+    def _on_ver_historial_rev(self) -> None:
+        sel = self.tree_rev.selection()
+        if not sel:
+            messagebox.showinfo("Revision de notas",
+                                "Seleccione una fila para ver su historial.")
+            return
+        ced = str(self.tree_rev.item(sel[0], "values")[0])
+        self.var_ced.set(ced)
+        self.nb.select(self.tab_buscar)
+        self._on_buscar()
 
     # ------------------------------------------------------------------ #
     #  Pestana: inscripcion con registro temporal (varios usuarios)
@@ -227,6 +391,17 @@ class App(tk.Tk):
         self.lbl_tanda.configure(text=f"Registro abierto: {t.usuario} | {t.sede_clave} {t.periodo}")
         self._log_insc(f"REGISTRO CARGADO: {t.usuario} -> {len(t.inscripciones())} inscripciones")
 
+    def _store_sede(self, clave: str):
+        """Devuelve el DataStore de la sede `clave`, cargandolo solo la 1a vez."""
+        k = clave.lower()
+        ds = self._stores.get(k)
+        if ds is None:
+            if self.reg is None:
+                raise KeyError("No se detecto el entorno de sedes. Use 'Recargar'.")
+            ds = self.reg.cargar(k)      # reutiliza el DataStore del Registro
+            self._stores[k] = ds
+        return ds
+
     def _on_anotar_ins(self) -> None:
         if self.tanda is None:
             messagebox.showinfo("Registro", "Abra primero un registro temporal.")
@@ -238,8 +413,11 @@ class App(tk.Tk):
         if not (ced and cod and turno and secc):
             messagebox.showinfo("Registro", "Complete cedula, codigo, turno y seccion.")
             return
-        reg = Registro()
-        ds = reg.cargar(self.tanda.sede_clave)
+        try:
+            ds = self._store_sede(self.tanda.sede_clave)
+        except KeyError as e:
+            messagebox.showerror("Registro", str(e))
+            return
         periodo = self.tanda.periodo
         sec = ds.seccion(cod, turno, secc, periodo)
         if sec is None:
@@ -337,6 +515,7 @@ class App(tk.Tk):
     def _detectar_entorno(self) -> None:
         self.entorno = resolver_entorno()
         self.reg = Registro()
+        self._stores.clear()      # las sedes pueden haber cambiado en disco
         self.log(f"[entorno] modo={self.entorno.modo}: {self.entorno.mensaje}")
 
         if self.entorno.modo == "vacio":
@@ -393,16 +572,39 @@ class App(tk.Tk):
         if not clave:
             return
         self.lbl_estado.configure(text=f"Cargando {clave}...")
+        self.cmb_sede.configure(state="disabled")
+        self.btn_exportar.configure(state="disabled")
         self.update_idletasks()
+
+        # Generacion: si el usuario cambia de sede mientras otra carga,
+        # los resultados de la carga vieja se descartan.
+        self._carga_gen = getattr(self, "_carga_gen", 0) + 1
+        generacion = self._carga_gen
 
         def trabajo():
             try:
-                self.ds = self.reg.cambiar(clave)
-                self.after(0, self._mostrar_info)
+                ds = self.reg.cambiar(clave)
+                self.after(0, lambda: self._fin_carga_generacional(
+                    generacion, ds=ds))
             except Exception as e:  # pragma: no cover
-                self.after(0, lambda: messagebox.showerror("Error", str(e)))
+                self.after(0, lambda: self._fin_carga_generacional(
+                    generacion, error=str(e)))
 
         threading.Thread(target=trabajo, daemon=True).start()
+
+    def _fin_carga_generacional(self, generacion: int,
+                                ds=None, error: str | None = None) -> None:
+        """Aplica el resultado de una carga solo si sigue siendo vigente."""
+        if generacion != self._carga_gen:
+            return  # respuesta vieja: se ignora
+        self.cmb_sede.configure(state="readonly")
+        self.btn_exportar.configure(state="normal")
+        if error is not None:
+            self.lbl_estado.configure(text="Error")
+            messagebox.showerror("Error", error)
+            return
+        self.ds = ds
+        self._mostrar_info()
 
     def _mostrar_info(self) -> None:
         if self.ds is None:
