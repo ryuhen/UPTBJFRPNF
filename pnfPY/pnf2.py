@@ -35,6 +35,7 @@ from core import carga_notas as CN
 from core import historial as H
 from core import multiusuario as MU
 from core import revision_notas as RV
+from core import lotes as LT
 
 
 # --------------------------------------------------------------------------- #
@@ -352,6 +353,53 @@ def _cmd_revision_notas(args: argparse.Namespace) -> int:
     if args.csv:
         RV.exportar_csv(res, args.csv)
         print(f"\nCSV escrito: {args.csv}")
+    return 0
+
+
+def _cmd_lotes(args: argparse.Namespace) -> int:
+    """Genera lotes de listados, constancias y promedios (SOLO LECTURA)."""
+    reg = Registro()
+    sedes = [s.strip() for s in (args.sede or "todas").split(",") if s.strip()]
+    tipos = [t.strip().lower() for t in (args.tipos or "").split(",") if t.strip()]
+    tipos = [t for t in tipos if t in LT.TIPOS]
+    if not tipos:
+        print("ERROR: indique --tipos notas,constancias,promedios.")
+        return 1
+
+    cedulas: set[str] = set()
+    if args.cedulas:
+        if not os.path.isfile(args.cedulas):
+            print(f"ERROR: no existe el archivo de cedulas: {args.cedulas}")
+            return 1
+        cedulas = LT.leer_cedulas(args.cedulas)
+        if not cedulas:
+            print(f"ERROR: el archivo no contiene cedulas validas: {args.cedulas}")
+            return 1
+
+    filtro = LT.FiltroLote(
+        sedes=sedes,
+        periodo=(args.periodo or "").strip(),
+        pnf=(args.pnf or "").strip().upper(),
+        cedulas=cedulas,
+        incluir_intersemestral=not args.sin_intersemestral,
+    )
+    res = LT.generar_lote(
+        reg, filtro, tipos, args.salida,
+        max_constancias_impresas=args.max_constancias,
+        progreso=lambda m: print(f"  {m}"),
+    )
+    print("OK:" if res.ok else "ERROR:", res.mensaje)
+    if not res.ok:
+        return 1
+    print(f"Carpeta: {res.carpeta}")
+    for ruta in res.archivos:
+        print(f"  {ruta}")
+    if res.advertencias:
+        print("Advertencias:")
+        for aviso in res.advertencias[:20]:
+            print(f"  - {aviso}")
+        if len(res.advertencias) > 20:
+            print(f"  ... y {len(res.advertencias) - 20} mas.")
     return 0
 
 
@@ -1442,6 +1490,29 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--csv", default=None,
                     help="Escribe la revision en este CSV (opcional).")
     sp.set_defaults(func=_cmd_revision_notas)
+
+    sp = sub.add_parser(
+        "lotes",
+        help="Genera lotes de notas, constancias y promedios (Excel + CSV).")
+    sp.add_argument("--sede", default="todas",
+                    help="todas o una lista separada por comas (barinas,...).")
+    sp.add_argument("--tipos", default="notas,constancias,promedios",
+                    help="notas,constancias,promedios (separados por coma).")
+    sp.add_argument("--periodo", default=None,
+                    help="Periodo del listado de notas (ej. 2025). Por defecto "
+                         "el ultimo de cada sede; use 'todos' para todos.")
+    sp.add_argument("--pnf", default=None,
+                    help="Codigo de PNF a filtrar (opcional).")
+    sp.add_argument("--cedulas", default=None,
+                    help="CSV/TXT con cedulas (una por linea o columna CEDULA).")
+    sp.add_argument("--salida", default=None,
+                    help="Carpeta de salida. Por defecto pnfPY/reportes/<fecha>.")
+    sp.add_argument("--max-constancias", type=int, default=300,
+                    help="Maximo de constancias imprimibles por libro "
+                         "(default 300).")
+    sp.add_argument("--sin-intersemestral", action="store_true",
+                    help="No incluir INS####I.DBF en el historial.")
+    sp.set_defaults(func=_cmd_lotes)
 
     sp = sub.add_parser("respaldar",
                         help="Genera un .zip cifrado (AES) con los DBF de una sede.")

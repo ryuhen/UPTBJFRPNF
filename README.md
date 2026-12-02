@@ -192,6 +192,71 @@ conservan tanto en la revisión como en la importación.
 
 ---
 
+## Lotes de reportes (notas, constancias y promedios)
+
+La pestaña **Lotes y reportes** de `python pnf2.py` (sin argumentos) genera en
+una sola corrida, y **sin modificar los DBF**, los tres reportes en Excel
+(`.xlsx`) y CSV (UTF-8 con BOM, separados por `;`):
+
+* **Listado de notas**: una fila por estudiante y UC del periodo elegido.
+* **Constancias**: resumen, detalle y bloques imprimibles por estudiante.
+* **Promedios**: ranking global, por sede y por PNF.
+
+También funciona por consola:
+
+```powershell
+cd pnfPY
+
+# Una sede y un periodo, los tres reportes
+python pnf2.py lotes --sede barinas --periodo 2025 --pnf 8EK2020
+
+# Todas las sedes, ultimo periodo de cada una
+python pnf2.py lotes --sede todas --tipos notas,constancias,promedios
+
+# Solo una lista de cedulas (CSV/TXT con una cedula por linea o columna CEDULA)
+python pnf2.py lotes --sede todas --cedulas "C:\ruta\cedulas.csv" `
+    --salida "C:\ruta\lote"
+```
+
+Opciones principales:
+
+| Opción | Descripción |
+| --- | --- |
+| `--sede` | `todas` (por defecto) o lista separada por comas (`barinas,pedraza`). |
+| `--tipos` | `notas`, `constancias`, `promedios` (por defecto los tres). |
+| `--periodo` | Periodo del listado de notas. Vacío = último de cada sede; `todos` = todos. |
+| `--pnf` | Código de PNF a filtrar (opcional). |
+| `--cedulas` | CSV/TXT con cédulas; limita todos los reportes a esas personas. |
+| `--salida` | Carpeta de salida. Por defecto `pnfPY/reportes/<fecha_hora>`. |
+| `--max-constancias` | Máximo de bloques imprimibles por libro (por defecto 300). |
+| `--sin-intersemestral` | No incluir los `INS####I.DBF` en el historial. |
+
+Reglas aplicadas (las mismas de `core/historial.py` y del sistema legado):
+
+* Nota mínima **12** general y **16** para el **PROYECTO** (`UFO.TIPO = 'P'`).
+* Por cada UC se toma la última nota; si aprobó alguna vez, la última aprobada.
+* **Promedio general**: UC con nota. **Promedio de aprobadas**: solo aprobadas.
+  **Promedio de cursadas**: todas; las sin nota cuentan como 0 (criterio legado).
+* En varias sedes el historial de una cédula se une: para cada UC gana la
+  versión aprobada y, entre iguales, la más reciente. El estudiante se asigna a
+  la sede de su inscripción más reciente.
+
+Archivos generados (según los tipos pedidos):
+
+```
+lote_AAAAMMDD_HHMMSS.xlsx
+listado_notas.csv
+constancias_resumen.csv
+constancias_detalle.csv
+promedios.csv
+```
+
+Si hay más estudiantes que `--max-constancias`, el Excel incluye igual el
+resumen y los CSV con el detalle, pero omite los bloques imprimibles de
+constancias para no crear un libro inmanejable.
+
+---
+
 ## Regenerar el repositorio
 
 ```powershell

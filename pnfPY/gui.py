@@ -30,6 +30,7 @@ from core import historial as H
 from core import multiusuario as MU
 from core import inscripcion as INS
 from core import revision_notas as RV
+from core import lotes as LT
 
 
 AZUL = "#1a3a6b"
@@ -100,6 +101,8 @@ class App(tk.Tk):
         self.nb.add(self.tab_rev, text="Revision de notas")
         self.tab_insc = ttk.Frame(self.nb, padding=8)
         self.nb.add(self.tab_insc, text="Inscripcion (varios usuarios)")
+        self.tab_lotes = ttk.Frame(self.nb, padding=8)
+        self.nb.add(self.tab_lotes, text="Lotes y reportes")
 
         self.tanda: MU.RegistroTemporal | None = None
 
@@ -107,6 +110,7 @@ class App(tk.Tk):
         self._construir_tab_buscar()
         self._construir_tab_rev()
         self._construir_tab_insc()
+        self._construir_tab_lotes()
 
         # Log inferior
         self.txt_log = tk.Text(self, height=6, bg=GRIS, state="disabled",
@@ -499,6 +503,243 @@ class App(tk.Tk):
             self._log_insc(f"{t.usuario:<18}{t.sede_clave:<10}{t.periodo:<6}"
                            f"ins={len(t.inscripciones()):<4}anul={len(t.anuladas()):<4}{t.estado}")
             self._log_insc(f"   {t.ruta}")
+
+    # ------------------------------------------------------------------ #
+    #  Pestana: lotes y reportes (solo lectura)
+    # ------------------------------------------------------------------ #
+    def _construir_tab_lotes(self) -> None:
+        ttk.Label(
+            self.tab_lotes,
+            text=("Genera en una sola corrida el listado de notas, las "
+                  "constancias y los promedios (Excel + CSV). Es SOLO "
+                  "LECTURA: no modifica los DBF de las sedes."),
+            justify="left", wraplength=900,
+        ).pack(anchor="w", pady=(0, 8))
+
+        f = ttk.LabelFrame(self.tab_lotes, text="Alcance", padding=8)
+        f.pack(fill="x", pady=4)
+
+        ttk.Label(f, text="Sedes:").grid(row=0, column=0, sticky="w")
+        self.var_lote_sedes = tk.StringVar(value="todas")
+        ttk.Entry(f, textvariable=self.var_lote_sedes, width=36).grid(
+            row=0, column=1, sticky="w", padx=4)
+        ttk.Label(f, text="(todas o lista: barinas,pedraza)",
+                  foreground="#666666").grid(row=0, column=2, sticky="w")
+
+        ttk.Label(f, text="Periodo notas:").grid(
+            row=1, column=0, sticky="w", pady=(6, 0))
+        self.var_lote_periodo = tk.StringVar()
+        ttk.Entry(f, textvariable=self.var_lote_periodo, width=14).grid(
+            row=1, column=1, sticky="w", padx=4, pady=(6, 0))
+        ttk.Label(f, text="(vacio = ultimo de cada sede; 'todos' = todos)",
+                  foreground="#666666").grid(row=1, column=2, sticky="w",
+                                             pady=(6, 0))
+
+        ttk.Label(f, text="PNF:").grid(row=2, column=0, sticky="w",
+                                       pady=(6, 0))
+        self.var_lote_pnf = tk.StringVar()
+        ttk.Entry(f, textvariable=self.var_lote_pnf, width=18).grid(
+            row=2, column=1, sticky="w", padx=4, pady=(6, 0))
+        ttk.Label(f, text="(codigo; vacio = todos)",
+                  foreground="#666666").grid(row=2, column=2, sticky="w",
+                                             pady=(6, 0))
+
+        ttk.Label(f, text="Cedulas:").grid(row=3, column=0, sticky="w",
+                                           pady=(6, 0))
+        self.var_lote_cedulas = tk.StringVar()
+        ttk.Entry(f, textvariable=self.var_lote_cedulas, width=52,
+                  state="readonly").grid(row=3, column=1, sticky="w",
+                                         padx=4, pady=(6, 0))
+        ttk.Button(f, text="Elegir CSV/TXT...",
+                   command=self._on_elegir_cedulas_lote).grid(
+                       row=3, column=2, sticky="w", pady=(6, 0))
+        ttk.Button(f, text="Quitar",
+                   command=lambda: self.var_lote_cedulas.set("")).grid(
+                       row=3, column=3, sticky="w", padx=(6, 0),
+                       pady=(6, 0))
+
+        g = ttk.LabelFrame(self.tab_lotes, text="Reportes a generar",
+                           padding=8)
+        g.pack(fill="x", pady=4)
+        self.var_lote_notas = tk.BooleanVar(value=True)
+        self.var_lote_constancias = tk.BooleanVar(value=True)
+        self.var_lote_promedios = tk.BooleanVar(value=True)
+        ttk.Checkbutton(g, text="Listado de notas",
+                        variable=self.var_lote_notas).pack(side="left")
+        ttk.Checkbutton(g, text="Constancias",
+                        variable=self.var_lote_constancias).pack(
+                            side="left", padx=(12, 0))
+        ttk.Checkbutton(g, text="Promedios",
+                        variable=self.var_lote_promedios).pack(
+                            side="left", padx=(12, 0))
+        self.var_lote_sin_inter = tk.BooleanVar(value=False)
+        ttk.Checkbutton(g, text="Excluir intersemestral (INS####I.DBF)",
+                        variable=self.var_lote_sin_inter).pack(
+                            side="left", padx=(18, 0))
+
+        h = ttk.LabelFrame(self.tab_lotes, text="Salida", padding=8)
+        h.pack(fill="x", pady=4)
+        ttk.Label(h, text="Carpeta:").grid(row=0, column=0, sticky="w")
+        self.var_lote_salida = tk.StringVar()
+        ttk.Entry(h, textvariable=self.var_lote_salida, width=62).grid(
+            row=0, column=1, sticky="w", padx=4)
+        ttk.Button(h, text="Elegir...",
+                   command=self._on_elegir_salida_lote).grid(
+                       row=0, column=2, padx=4)
+        ttk.Label(h, text="Max constancias:").grid(
+            row=1, column=0, sticky="w", pady=(6, 0))
+        self.var_lote_max = tk.StringVar(value="300")
+        ttk.Entry(h, textvariable=self.var_lote_max, width=8).grid(
+            row=1, column=1, sticky="w", padx=4, pady=(6, 0))
+        ttk.Label(
+            h,
+            text=("(sobre el limite se generan resumen y CSV, no los bloques "
+                  "imprimibles)"),
+            foreground="#666666").grid(row=1, column=2, columnspan=2,
+                                       sticky="w", pady=(6, 0))
+
+        barra = ttk.Frame(self.tab_lotes)
+        barra.pack(fill="x", pady=(6, 0))
+        self.btn_lote_generar = ttk.Button(
+            barra, text="Generar lote", command=self._on_generar_lote)
+        self.btn_lote_generar.pack(side="left")
+        self.btn_lote_abrir = ttk.Button(
+            barra, text="Abrir carpeta", command=self._on_abrir_carpeta_lote,
+            state="disabled")
+        self.btn_lote_abrir.pack(side="left", padx=6)
+
+        self.txt_lote = tk.Text(self.tab_lotes, height=9, bg=GRIS,
+                                font=("Consolas", 9))
+        self.txt_lote.pack(fill="both", expand=True, pady=(6, 0))
+        self._ultima_carpeta_lote = ""
+
+    def _on_elegir_cedulas_lote(self) -> None:
+        ruta = filedialog.askopenfilename(
+            title="Archivo de cedulas (CSV o TXT)",
+            filetypes=(("CSV/TXT", "*.csv *.txt"), ("Todos los archivos", "*.*")),
+        )
+        if ruta:
+            self.var_lote_cedulas.set(ruta)
+
+    def _on_elegir_salida_lote(self) -> None:
+        ruta = filedialog.askdirectory(
+            title="Carpeta donde guardar el lote de reportes")
+        if ruta:
+            self.var_lote_salida.set(ruta)
+
+    def _on_generar_lote(self) -> None:
+        if self.reg is None:
+            messagebox.showinfo(
+                "Lotes y reportes",
+                "Primero detecte el entorno de datos (boton Recargar).")
+            return
+        tipos = [nombre for nombre, var in (
+            ("notas", self.var_lote_notas),
+            ("constancias", self.var_lote_constancias),
+            ("promedios", self.var_lote_promedios),
+        ) if var.get()]
+        if not tipos:
+            messagebox.showinfo("Lotes y reportes",
+                                "Marque al menos un tipo de reporte.")
+            return
+
+        sedes = [s.strip() for s in self.var_lote_sedes.get().split(",")
+                 if s.strip()] or ["todas"]
+        try:
+            max_constancias = int(self.var_lote_max.get().strip() or "300")
+        except ValueError:
+            messagebox.showerror("Lotes y reportes",
+                                 "El maximo de constancias debe ser un numero.")
+            return
+        if max_constancias <= 0:
+            messagebox.showerror("Lotes y reportes",
+                                 "El maximo de constancias debe ser mayor que 0.")
+            return
+
+        cedulas: set[str] = set()
+        ruta_cedulas = self.var_lote_cedulas.get().strip()
+        if ruta_cedulas:
+            try:
+                cedulas = LT.leer_cedulas(ruta_cedulas)
+            except OSError as e:
+                messagebox.showerror("Lotes y reportes", str(e))
+                return
+            if not cedulas:
+                messagebox.showerror(
+                    "Lotes y reportes",
+                    "El archivo de cedulas no contiene cedulas validas.")
+                return
+
+        filtro = LT.FiltroLote(
+            sedes=sedes,
+            periodo=self.var_lote_periodo.get().strip(),
+            pnf=self.var_lote_pnf.get().strip().upper(),
+            cedulas=cedulas,
+            incluir_intersemestral=not self.var_lote_sin_inter.get(),
+        )
+        salida = self.var_lote_salida.get().strip() or None
+
+        self.btn_lote_generar.configure(state="disabled")
+        self.btn_lote_abrir.configure(state="disabled")
+        self.txt_lote.delete("1.0", "end")
+        self.txt_lote.insert("1.0", "Generando lote...\n")
+        self.log(f"[lotes] inicio: {', '.join(tipos)} | sedes={', '.join(sedes)} | "
+                 f"periodo={filtro.periodo or 'ultimo'} | pnf={filtro.pnf or 'todos'}")
+
+        def trabajo():
+            try:
+                res = LT.generar_lote(
+                    self.reg, filtro, tipos, salida,
+                    max_constancias_impresas=max_constancias,
+                    progreso=lambda m: self.after(
+                        0, lambda mensaje=m: self.log(f"[lotes] {mensaje}")),
+                )
+                self.after(0, lambda: self._lote_terminado(res))
+            except Exception as e:  # pragma: no cover - defensivo en la GUI
+                self.after(0, lambda: self._lote_error(str(e)))
+
+        threading.Thread(target=trabajo, daemon=True).start()
+
+    def _lote_terminado(self, res: LT.ResultadoLote) -> None:
+        self.btn_lote_generar.configure(state="normal")
+        lineas = [("OK: " if res.ok else "ERROR: ") + res.mensaje, ""]
+        if res.ok:
+            lineas.append(f"Carpeta: {res.carpeta}")
+            lineas.append("")
+            lineas.append("Archivos:")
+            lineas += [f"  {os.path.basename(ruta)}" for ruta in res.archivos]
+            self._ultima_carpeta_lote = res.carpeta
+            self.btn_lote_abrir.configure(state="normal")
+            self.log(f"[lotes] {res.mensaje}")
+        if res.advertencias:
+            lineas += ["", "Advertencias:"]
+            lineas += [f"  - {aviso}" for aviso in res.advertencias[:50]]
+            if len(res.advertencias) > 50:
+                lineas.append(
+                    f"  ... y {len(res.advertencias) - 50} mas.")
+        self.txt_lote.delete("1.0", "end")
+        self.txt_lote.insert("1.0", "\n".join(lineas))
+        if res.ok:
+            messagebox.showinfo("Lotes y reportes", res.mensaje)
+        else:
+            messagebox.showerror("Lotes y reportes", res.mensaje)
+
+    def _lote_error(self, mensaje: str) -> None:
+        self.btn_lote_generar.configure(state="normal")
+        self.txt_lote.delete("1.0", "end")
+        self.txt_lote.insert("1.0", "ERROR: " + mensaje)
+        self.log(f"[lotes] ERROR: {mensaje}")
+        messagebox.showerror("Lotes y reportes", mensaje)
+
+    def _on_abrir_carpeta_lote(self) -> None:
+        carpeta = self._ultima_carpeta_lote
+        if not carpeta:
+            return
+        try:
+            os.startfile(carpeta)  # type: ignore[attr-defined]
+        except Exception as e:  # pragma: no cover - defensivo
+            messagebox.showerror("Lotes y reportes",
+                                 f"No se pudo abrir la carpeta:\n{e}")
 
     # ------------------------------------------------------------------ #
     #  Log
